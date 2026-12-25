@@ -50,8 +50,9 @@ plex             UP   http:200
 | `evt`                                | Recent transitions: `<age in seconds>` TAB the line; `?` when its time could not be read. Fails: `nolog`; the reply stays readable, with no "last" part |
 | `--- end ---`                        | The last line. Without it the reply was cut short                                                |
 
-Ages are counted on the box and sent as whole seconds: no clock time crosses
-the wire.
+Ages are counted on the box and sent as whole seconds. An event line still
+carries the box's own timestamp as text; perch drops it and compares no
+clock times.
 
 ## Config
 
