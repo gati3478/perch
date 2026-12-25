@@ -101,8 +101,10 @@ impl Battery for SysfsBattery {
         BatteryState::Known {
             percent,
             status: status(&directory),
-            deciwatts: number(POWER_NOW)
-                .map(|microwatts| (microwatts + HALF_A_DECIWATT) / MICROWATTS_PER_DECIWATT),
+            // A draw too large to round is left out, as an unreadable one is.
+            deciwatts: number(POWER_NOW).and_then(|microwatts| {
+                Some(microwatts.checked_add(HALF_A_DECIWATT)? / MICROWATTS_PER_DECIWATT)
+            }),
         }
     }
 }

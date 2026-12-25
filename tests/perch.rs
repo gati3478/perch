@@ -152,6 +152,57 @@ fn each_watcher_fail_code_is_said() {
 }
 
 #[test]
+fn a_watcher_time_ahead_of_the_box_clock_cannot_tell() {
+    let sandbox = Sandbox::well();
+    sandbox.frame(&with_watcher(
+        "--- section:watcher status:ok ---\nage_s=-999999\n",
+    ));
+    let run = sandbox.run();
+
+    assert_eq!(
+        box_line(&run),
+        " box     cannot tell: the watcher's time is ahead of the box's clock · tunnel ok"
+    );
+    assert_eq!(run.code, CANNOT_TELL);
+}
+
+#[test]
+fn an_unreadable_watcher_section_is_said() {
+    let watchers = [
+        "--- section:watcher status:fail:weird ---\n",
+        "--- section:watcher status:okay ---\nage_s=420\n",
+        "--- section:watcher status:ok ---\nage_s=99999999999999999999\n",
+    ];
+
+    for watcher in watchers {
+        let sandbox = Sandbox::well();
+        sandbox.frame(&with_watcher(watcher));
+        let run = sandbox.run();
+
+        assert_eq!(
+            box_line(&run),
+            " box     cannot tell: the watcher section was unreadable · tunnel ok",
+            "{watcher:?}"
+        );
+        assert_eq!(run.code, CANNOT_TELL, "{watcher:?}");
+    }
+}
+
+#[test]
+fn an_event_time_ahead_of_the_box_clock_changes_no_verdict() {
+    let sandbox = Sandbox::well();
+    sandbox.frame(&fixture("well").replace("95999\t", "-95999\t"));
+    let run = sandbox.run();
+
+    assert!(
+        box_line(&run).contains("last miniflux DOWN -> UP 0 s ago"),
+        "{}",
+        box_line(&run)
+    );
+    assert_eq!(run.code, WELL);
+}
+
+#[test]
 fn an_inactive_tunnel_is_down() {
     let sandbox = Sandbox::well();
     sandbox.ctl("unit.state", "inactive");
@@ -202,7 +253,7 @@ fn an_unreadable_tunnel_is_a_question_mark() {
         box_line(&run),
         " box     8 up · tunnel ? · last miniflux DOWN -> UP 1 d ago                    checked 7 min ago ",
     );
-    assert_eq!(run.code, PATH_DOWN);
+    assert_eq!(run.code, CANNOT_TELL);
 }
 
 #[test]
@@ -228,7 +279,7 @@ fn qbittorrent_answering_nonsense_cannot_tell() {
         down_line(&run),
         " down    cannot tell: qBittorrent's answer was not a list                       feeds 859 unread ",
     );
-    assert_eq!(run.code, PATH_DOWN);
+    assert_eq!(run.code, CANNOT_TELL);
 }
 
 #[test]
@@ -246,7 +297,7 @@ fn no_qbittorrent_key_cannot_tell() {
         0,
         "no request without a key"
     );
-    assert_eq!(run.code, PATH_DOWN);
+    assert_eq!(run.code, CANNOT_TELL);
 }
 
 #[test]
@@ -260,6 +311,134 @@ fn miniflux_failing_is_a_question_mark() {
         " down    2 active · 2 arrived today                                                      feeds ? ",
     );
     assert_eq!(run.code, PATH_DOWN);
+}
+
+#[test]
+fn an_empty_qbittorrent_key_cannot_tell() {
+    let sandbox = Sandbox::well();
+    std::fs::write(sandbox.home.join(".config/qbt-tui/api-key"), "\n").expect("write");
+    let run = sandbox.run();
+
+    assert_eq!(
+        down_line(&run),
+        " down    cannot tell: no qBittorrent key                                        feeds 859 unread ",
+    );
+    assert_eq!(run.code, CANNOT_TELL);
+}
+
+#[test]
+fn a_newsboat_config_without_the_miniflux_settings_is_a_question_mark() {
+    let sandbox = Sandbox::well();
+    std::fs::write(
+        sandbox.home.join(".config/newsboat/config"),
+        "auto-reload yes\n",
+    )
+    .expect("write");
+    let run = sandbox.run();
+
+    assert_eq!(
+        down_line(&run),
+        " down    2 active · 2 arrived today                                                      feeds ? ",
+    );
+    assert_eq!(
+        sandbox.log("curl").matches("/v1/feeds/counters").count(),
+        0,
+        "no request without a URL and a token"
+    );
+    assert_eq!(run.code, CANNOT_TELL);
+}
+
+#[test]
+fn a_tunnel_known_down_is_3_over_a_missing_key() {
+    let sandbox = Sandbox::well();
+    sandbox.ctl("unit.state", "failed");
+    std::fs::remove_file(sandbox.home.join(".config/qbt-tui/api-key")).expect("remove");
+    let run = sandbox.run();
+
+    assert_eq!(run.code, PATH_DOWN);
+}
+
+#[test]
+fn a_carriage_return_ends_the_key_line() {
+    let sandbox = Sandbox::well();
+    std::fs::write(
+        sandbox.home.join(".config/qbt-tui/api-key"),
+        format!("{KEY}\rX-Evil: 1\n"),
+    )
+    .expect("write");
+    std::fs::write(
+        sandbox.home.join(".config/newsboat/miniflux-token"),
+        format!("{TOKEN}\r\n"),
+    )
+    .expect("write");
+    let run = sandbox.run();
+
+    assert_eq!(run.lines(), [BOX_WELL, DOWN_WELL, DEVICE_WELL]);
+    assert_eq!(
+        sandbox.log("curl").matches("[credential ok]").count(),
+        2,
+        "{}",
+        sandbox.log("curl")
+    );
+    assert_eq!(run.code, WELL);
+}
+
+#[test]
+fn a_key_with_a_control_character_is_no_key() {
+    let sandbox = Sandbox::well();
+    std::fs::write(
+        sandbox.home.join(".config/qbt-tui/api-key"),
+        format!("{KEY}\u{1b}X\n"),
+    )
+    .expect("write");
+    let run = sandbox.run();
+
+    assert_eq!(
+        down_line(&run),
+        " down    cannot tell: no qBittorrent key                                        feeds 859 unread ",
+    );
+    assert_eq!(
+        sandbox.log("curl").matches("api/v2").count(),
+        0,
+        "no request with a control character in the key"
+    );
+    assert_eq!(run.code, CANNOT_TELL);
+}
+
+#[test]
+fn unread_counts_past_any_number_are_a_question_mark() {
+    let sandbox = Sandbox::well();
+    sandbox.ctl(
+        "feeds.out",
+        r#"{"unreads":{"1":18446744073709551615,"2":1}}"#,
+    );
+    let run = sandbox.run();
+
+    assert_eq!(
+        down_line(&run),
+        " down    2 active · 2 arrived today                                                      feeds ? ",
+    );
+    assert_eq!(run.code, CANNOT_TELL);
+}
+
+#[test]
+fn a_power_draw_past_any_number_is_left_out_as_an_unreadable_one_is() {
+    for power_now in ["18446744073709551615\n", "lots\n"] {
+        let sandbox = Sandbox::well();
+        std::fs::write(
+            sandbox.power_supply.join("axp20x-battery/power_now"),
+            power_now,
+        )
+        .expect("write");
+        let run = sandbox.run();
+
+        assert_eq!(
+            device_line(&run),
+            " device  95 % charging · wifi 48 % · tailnet up",
+            "{power_now:?}"
+        );
+        assert_eq!(run.code, WELL, "{power_now:?}");
+    }
 }
 
 #[test]
@@ -439,6 +618,50 @@ fn no_line_outgrows_the_width() {
 }
 
 #[test]
+fn at_a_narrow_width_the_fault_is_drawn_and_the_check_time_is_not() {
+    let sandbox = Sandbox::well();
+    sandbox.frame(&fixture("restarted"));
+    let run = sandbox.run_at(20);
+
+    assert_eq!(box_line(&run), " box     DOWN: plex…");
+    for line in run.lines() {
+        assert!(line.chars().count() <= 20, "{line:?}");
+    }
+    assert_eq!(run.code, SERVICE_DOWN);
+}
+
+#[test]
+fn absurd_columns_are_capped() {
+    for columns in [100_000_000_000, usize::MAX] {
+        let sandbox = Sandbox::well();
+        let run = sandbox.run_at(columns);
+
+        assert_eq!(run.code, WELL, "{columns}: {}", run.stderr);
+        assert_eq!(run.lines().len(), 3, "{columns}");
+        for line in run.lines() {
+            assert!(line.chars().count() <= 500, "{columns}: {line:?}");
+        }
+    }
+}
+
+#[test]
+fn an_absurd_deadline_is_one_line_and_exit_2() {
+    let sandbox = Sandbox::well();
+    sandbox.write_config(Some(u64::MAX));
+    let run = sandbox.run();
+
+    assert_eq!(run.code, 2, "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+    assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+    assert!(
+        run.stderr.starts_with("perch: invalid config ") && run.stderr.contains("deadline_s"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(sandbox.log("ssh"), "", "nothing ran");
+}
+
+#[test]
 fn arrived_today_counts_from_local_midnight() {
     let sandbox = Sandbox::well();
     let midnight = midnight_s();
@@ -479,7 +702,7 @@ fn version_is_the_package_version() {
     command.arg("--version");
     let run = sandbox.run_with(command);
 
-    assert_eq!((run.code, run.stdout.as_str()), (0, "perch 0.1.0\n"));
+    assert_eq!((run.code, run.stdout.as_str()), (0, "perch 0.1.1\n"));
 }
 
 #[test]
@@ -537,6 +760,58 @@ fn an_invalid_config_is_one_line_and_exit_2() {
         "{}",
         run.stderr
     );
+}
+
+#[test]
+fn a_config_value_that_reads_as_an_option_is_refused() {
+    let cases = [
+        ("ssh_host = \"seedbox\"", "ssh_host = \"-oProxyCommand=sh\""),
+        ("unit = \"tunnel\"", "unit = \"--host=x\""),
+        ("collector = \"bin/perch-collect\"", "collector = \"\""),
+        (
+            &format!("url = \"{QBT_URL}\"") as &str,
+            "url = \"-K/etc/passwd\"",
+        ),
+    ];
+
+    for (line, refused) in cases {
+        let sandbox = Sandbox::well();
+        let config = std::fs::read_to_string(sandbox.config_path()).expect("read");
+        std::fs::write(sandbox.config_path(), config.replace(line, refused)).expect("write");
+        let run = sandbox.run();
+
+        assert_eq!(run.code, 2, "{refused}");
+        assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+        assert!(
+            run.stderr.starts_with("perch: invalid config "),
+            "{}",
+            run.stderr
+        );
+        assert_eq!(sandbox.all_logs(), "", "{refused}: nothing ran");
+    }
+}
+
+#[test]
+fn a_miniflux_url_that_is_not_http_is_a_question_mark() {
+    for url in ["-K/etc/passwd", "file:///etc/passwd"] {
+        let sandbox = Sandbox::well();
+        std::fs::write(
+            sandbox.home.join(".config/newsboat/config"),
+            format!(
+                "miniflux-url \"{url}\"\nminiflux-tokenfile \"~/.config/newsboat/miniflux-token\"\n"
+            ),
+        )
+        .expect("write");
+        let run = sandbox.run();
+
+        assert_eq!(
+            down_line(&run),
+            " down    2 active · 2 arrived today                                                      feeds ? ",
+            "{url}"
+        );
+        assert!(!sandbox.log("curl").contains(url), "{url} reached curl");
+        assert_eq!(run.code, CANNOT_TELL, "{url}");
+    }
 }
 
 #[test]

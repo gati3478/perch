@@ -72,9 +72,15 @@ impl Glance {
         })
     }
 
-    /// The device's own state never changes it.
+    /// The device's own state never changes it. A path known down outranks
+    /// one that cannot be read from here: it is the one fact in hand.
     pub fn verdict(&self) -> Verdict {
-        let path_down = self.tunnel != TunnelState::Ok
+        let path_down = matches!(
+            self.tunnel,
+            TunnelState::Starting | TunnelState::Retrying | TunnelState::Down
+        ) || self.downloads == DownloadsState::NoAnswer
+            || self.feeds == FeedsState::NoAnswer;
+        let path_unread = self.tunnel == TunnelState::Unknown
             || matches!(self.downloads, DownloadsState::CannotTell(_))
             || self.feeds == FeedsState::Unknown;
 
@@ -82,6 +88,7 @@ impl Glance {
             BoxState::CannotTell(_) => Verdict::CannotTell,
             BoxState::Down { .. } => Verdict::ServiceDown,
             BoxState::Up { .. } if path_down => Verdict::PathDown,
+            BoxState::Up { .. } if path_unread => Verdict::CannotTell,
             BoxState::Up { .. } => Verdict::Well,
         }
     }
@@ -159,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn any_path_not_ok_is_3() {
+    fn a_path_known_down_is_3() {
         let cases = [
             Glance {
                 tunnel: TunnelState::Starting,
@@ -173,6 +180,24 @@ mod tests {
                 tunnel: TunnelState::Down,
                 ..well()
             },
+            Glance {
+                downloads: DownloadsState::NoAnswer,
+                ..well()
+            },
+            Glance {
+                feeds: FeedsState::NoAnswer,
+                ..well()
+            },
+        ];
+
+        for glance in cases {
+            assert_eq!(glance.verdict(), Verdict::PathDown, "{glance:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_read_from_here_is_2() {
+        let cases = [
             Glance {
                 tunnel: TunnelState::Unknown,
                 ..well()
@@ -188,7 +213,30 @@ mod tests {
         ];
 
         for glance in cases {
-            assert_eq!(glance.verdict(), Verdict::PathDown, "{glance:?}");
+            assert_eq!(glance.verdict(), Verdict::CannotTell, "{glance:?}");
         }
+    }
+
+    #[test]
+    fn a_path_known_down_is_3_over_a_path_that_cannot_be_read() {
+        let glance = Glance {
+            tunnel: TunnelState::Down,
+            downloads: DownloadsState::CannotTell("no qBittorrent key".to_owned()),
+            feeds: FeedsState::Unknown,
+            ..well()
+        };
+
+        assert_eq!(glance.verdict().code(), 3);
+    }
+
+    #[test]
+    fn a_service_down_is_1_over_a_path_that_cannot_be_read() {
+        let glance = Glance {
+            seedbox: down(),
+            tunnel: TunnelState::Unknown,
+            ..well()
+        };
+
+        assert_eq!(glance.verdict().code(), 1);
     }
 }

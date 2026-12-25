@@ -73,10 +73,15 @@ impl Runner for SystemRunner {
             });
         }
 
+        // Write on a thread too, so a program that never reads its input
+        // cannot hold the deadline off. A program that exits without reading
+        // is no failure here; its exit code says what happened. The pipe
+        // closes when the thread ends, which a killed program's end ensures.
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            // A program that exits without reading its input is no failure
-            // here; its exit code says what happened.
-            let _ = pipe.write_all(text.as_bytes());
+            let bytes = text.as_bytes().to_vec();
+            thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            });
         }
 
         let Some(status) = wait_until(&mut child, until) else {
@@ -168,6 +173,23 @@ mod tests {
             Outcome::TimedOut
         );
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn the_deadline_holds_while_a_program_leaves_its_stdin_unread() {
+        // Far past any pipe buffer, so the write cannot finish on its own.
+        let input = "k".repeat(4 * 1024 * 1024);
+        let started = Instant::now();
+
+        assert_eq!(
+            sh("exec sleep 6", Some(&input), Duration::from_millis(500)),
+            Outcome::TimedOut
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

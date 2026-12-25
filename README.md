@@ -12,11 +12,14 @@ handheld Linux terminal.
 
 perch reaches the world only by running programs found on `PATH`: `ssh`,
 `curl`, `nmcli`, `tailscale` and `systemctl`. Each program has a deadline and
-is killed at it; a helper it started itself (an ssh `ProxyCommand`, say) is
-not. Of anything they print, only printable ASCII, tab and newline are kept.
+is killed at it, also while perch is still writing its standard input; a
+helper it started itself (an ssh `ProxyCommand`, say) is not. Of anything they
+print, only printable ASCII, tab and newline are kept.
 perch's one connection of its own is a knock on the tunnel's local forward,
 on 127.0.0.1. The qBittorrent key and the Miniflux token reach `curl` as a header
-on its standard input, never as an argument.
+on its standard input, never as an argument. Each is its file's first line,
+ended by a carriage return or a newline; one with any other control character
+in it is not sent.
 
 ## Sources
 
@@ -64,7 +67,7 @@ clock times.
 ssh_host = "seedbox"             # an alias in ~/.ssh/config
 collector = "bin/perch-collect"  # run on the box, relative to its home
 stale_after_s = 2100             # a watcher older than this is "cannot tell"
-deadline_s = 10                  # optional, default 10: ssh is killed after this
+deadline_s = 10                  # optional, default 10, at most 3600: ssh is killed after this
 
 [tunnel]
 unit = "tunnel"                  # the systemd --user unit that holds the forwards
@@ -76,27 +79,37 @@ url = "http://127.0.0.1:8080/api/v2/torrents/info"
 key_file = "~/.config/qbt-tui/api-key"
 
 [feeds]
-newsboat_config = "~/.config/newsboat/config"   # its miniflux-url and miniflux-tokenfile, read only as key "value"
+newsboat_config = "~/.config/newsboat/config"   # its miniflux-url (http:// or https://) and miniflux-tokenfile, read only as key "value"
 
 [device]
 power_supply = "/sys/class/power_supply"   # optional, this is the default
 ```
 
+`ssh_host`, `collector` and `unit` reach a program as arguments, so none may
+be empty or start with `-`; `url` must start with `http://` or `https://`.
+
 ## Exit codes
 
-| Code | Meaning                                                                         |
-| ---- | ------------------------------------------------------------------------------- |
-| 0    | All well                                                                        |
-| 1    | A service on the box is down                                                    |
-| 2    | Cannot tell: unreachable, collector missing, stale, cut short, unknown schema, no services listed, an unreadable service line, a watcher that is missing or has written nothing; also a missing or invalid config, or no `HOME` |
-| 3    | The box is well and a path from here is not: the tunnel, qBittorrent, Miniflux  |
+The first row that holds decides the code.
+
+| Code | When                                                                                                         |
+| ---- | ------------------------------------------------------------------------------------------------------------ |
+| 2    | perch could not start: no config, an unreadable or invalid one, no `HOME`, an unknown argument               |
+| 2    | The box cannot tell: unreachable, no answer in time, ssh not installed, the collector missing or failed, an unknown schema, a reply cut short, no watcher section or an unreadable one, a watcher that is missing (`missing`), has written nothing (`nostatus`), has no time in its file (`notime`), whose time is ahead of the box's clock, or that is stale, no services listed, an unreadable service line |
+| 1    | A service on the box is down                                                                                 |
+| 3    | A path from here is known down: the tunnel unit is down, retrying or starting, or a request to qBittorrent or Miniflux got no answer |
+| 2    | A path cannot be read from here: `systemctl` failed, did not answer or gave no state (`tunnel ?`), no usable qBittorrent key, an answer that is not qBittorrent's list, `curl` not installed, or for Miniflux (`feeds ?`) newsboat's config gives no `http(s)://` URL or no readable token, or the answer has no readable count |
+| 0    | All well                                                                                                     |
 
 The device line never changes the code.
 
 ## Output
 
-Width is `$COLUMNS`, else the terminal's, else 97; every line is cut to it
-with `…`. Colour only on a terminal, with `NO_COLOR` unset or empty.
+Width is `$COLUMNS` (at most 500), else the terminal's, else 97; every line
+is cut to it with `…`. A right-hand part (`checked …`, `feeds …`) is drawn only
+while the line's label and every fault left of it still fit beside it;
+otherwise it is dropped whole and the left part is cut alone. Colour only on a
+terminal, with `NO_COLOR` unset or empty.
 
 ## perch-smoke
 

@@ -9,6 +9,12 @@ const CONFIG_FILE: &str = "config.toml";
 const DOT_CONFIG: &str = ".config";
 const HOME_PREFIX: &str = "~/";
 const DEFAULT_BOX_DEADLINE_S: u64 = 10;
+/// The longest deadline taken; ssh past an hour is no glance.
+const MAX_BOX_DEADLINE_S: u64 = 3600;
+/// What a program would read as the start of an option.
+const OPTION_PREFIX: char = '-';
+/// The schemes a URL handed to curl may have.
+const HTTP_SCHEMES: [&str; 2] = ["http://", "https://"];
 const DEFAULT_GRACE_RESTARTS: u64 = 3;
 const DEFAULT_POWER_SUPPLY: &str = "/sys/class/power_supply";
 
@@ -176,6 +182,27 @@ pub fn load(path: &Path, home: &Path) -> Result<Config, ConfigError> {
 fn parse(text: &str, home: &Path) -> Result<Config, String> {
     let raw: RawConfig = toml::from_str(text).map_err(|error| one_line(error.message()))?;
 
+    if raw.seedbox.deadline_s > MAX_BOX_DEADLINE_S {
+        return Err(format!(
+            "box.deadline_s is {}, past the most allowed, {MAX_BOX_DEADLINE_S}",
+            raw.seedbox.deadline_s
+        ));
+    }
+    // Each reaches ssh or systemctl as an argument, where a leading dash
+    // would make it an option.
+    for (key, value) in [
+        ("box.ssh_host", &raw.seedbox.ssh_host),
+        ("box.collector", &raw.seedbox.collector),
+        ("tunnel.unit", &raw.tunnel.unit),
+    ] {
+        if value.is_empty() || value.starts_with(OPTION_PREFIX) {
+            return Err(format!("{key} must not be empty or start with '-'"));
+        }
+    }
+    if !is_http(&raw.downloads.url) {
+        return Err("downloads.url must start with http:// or https://".to_owned());
+    }
+
     Ok(Config {
         seedbox: BoxConfig {
             ssh_host: raw.seedbox.ssh_host,
@@ -199,6 +226,12 @@ fn parse(text: &str, home: &Path) -> Result<Config, String> {
             power_supply: expand_home(&raw.device.power_supply, home),
         },
     })
+}
+
+/// Whether `url` starts with `http://` or `https://`, so curl cannot read it
+/// as an option.
+pub(crate) fn is_http(url: &str) -> bool {
+    HTTP_SCHEMES.iter().any(|scheme| url.starts_with(scheme))
 }
 
 fn one_line(message: &str) -> String {
@@ -280,6 +313,62 @@ power_supply = "/tmp/ps"
 
         assert!(why.contains("unit_name"), "{why}");
         assert!(!why.contains('\n'), "{why}");
+    }
+
+    #[test]
+    fn a_deadline_past_an_hour_is_refused() {
+        let hour = parse(
+            &FULL.replace("deadline_s = 4", "deadline_s = 3600"),
+            Path::new(HOME),
+        )
+        .expect("valid");
+        assert_eq!(hour.seedbox.deadline_s, 3600);
+
+        for deadline in ["3601", "18446744073709551615"] {
+            let why = parse(
+                &FULL.replace("deadline_s = 4", &format!("deadline_s = {deadline}")),
+                Path::new(HOME),
+            )
+            .expect_err("invalid");
+
+            assert!(why.contains("deadline_s"), "{why}");
+            assert!(!why.contains('\n'), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_value_passed_to_a_program_is_refused_empty_or_starting_with_a_dash() {
+        let fields = [
+            ("ssh_host = \"seedbox\"", "ssh_host"),
+            ("collector = \"bin/perch-collect\"", "collector"),
+            ("unit = \"tunnel\"", "unit"),
+        ];
+
+        for (line, key) in fields {
+            for value in ["", "-oProxyCommand=sh", "--host=x"] {
+                let text = FULL.replace(line, &format!("{key} = \"{value}\""));
+                let why = parse(&text, Path::new(HOME)).expect_err("invalid");
+
+                assert!(why.contains(key), "{key} = {value:?}: {why}");
+                assert!(!why.contains('\n'), "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_downloads_url_must_be_http_or_https() {
+        let line = "url = \"http://127.0.0.1:8080/api/v2/torrents/info\"";
+
+        for value in ["", "-K/etc/passwd", "file:///etc/passwd", "127.0.0.1:8080"] {
+            let text = FULL.replace(line, &format!("url = \"{value}\""));
+            let why = parse(&text, Path::new(HOME)).expect_err("invalid");
+
+            assert!(why.contains("downloads.url"), "{value:?}: {why}");
+            assert!(!why.contains('\n'), "{why}");
+        }
+
+        let https = FULL.replace("url = \"http://", "url = \"https://");
+        assert!(parse(&https, Path::new(HOME)).is_ok());
     }
 
     #[test]

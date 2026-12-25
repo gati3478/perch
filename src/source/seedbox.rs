@@ -191,22 +191,25 @@ fn section_header(line: &str) -> Option<(&str, &str)> {
 }
 
 fn watcher_age(section: Option<&Section<'_>>) -> Result<u64, &'static str> {
-    const NO_SECTION: &str = "the reply had no watcher section";
-    let section = section.ok_or(NO_SECTION)?;
+    const UNREADABLE: &str = "the watcher section was unreadable";
+    let section = section.ok_or("the reply had no watcher section")?;
 
     match section.status.strip_prefix(STATUS_FAIL) {
         Some("missing") => return Err("no watcher on the box"),
         Some("nostatus") => return Err("the watcher has written nothing"),
         Some("notime") => return Err("the watcher's file has no time"),
-        _ if !section.is_ok() => return Err(NO_SECTION),
+        _ if !section.is_ok() => return Err(UNREADABLE),
         _ => {}
     }
 
-    section
+    let age = section
         .lines()
-        .find_map(|line| line.strip_prefix(AGE_KEY)?.trim().parse::<i64>().ok())
-        .map(|age| u64::try_from(age).unwrap_or(0))
-        .ok_or(NO_SECTION)
+        .find_map(|line| line.strip_prefix(AGE_KEY))
+        .and_then(|age| age.trim().parse::<i64>().ok())
+        .ok_or(UNREADABLE)?;
+
+    // A negative age would read as freshly checked, which nothing vouches for.
+    u64::try_from(age).map_err(|_| "the watcher's time is ahead of the box's clock")
 }
 
 /// `name STATE detail…` → (name, state); none unless the state is UP or DOWN.
@@ -390,13 +393,29 @@ mod tests {
     }
 
     #[test]
-    fn a_watcher_section_without_an_age_is_said() {
-        let watcher = "--- section:watcher status:ok ---\nage_s=soon\n";
+    fn a_watcher_section_without_a_readable_age_is_unreadable() {
+        for body in ["age_s=soon\n", "", "age_s=99999999999999999999\n"] {
+            let watcher = format!("--- section:watcher status:ok ---\n{body}");
 
-        assert_eq!(
-            parse_frame(&frame(watcher, SVC_OK, EVT_NONE), STALE_AFTER_S),
-            cannot_tell("the reply had no watcher section"),
-        );
+            assert_eq!(
+                parse_frame(&frame(&watcher, SVC_OK, EVT_NONE), STALE_AFTER_S),
+                cannot_tell("the watcher section was unreadable"),
+                "{body:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn a_watcher_time_ahead_of_the_box_clock_cannot_tell() {
+        for age in ["-1", "-999999"] {
+            let watcher = format!("--- section:watcher status:ok ---\nage_s={age}\n");
+
+            assert_eq!(
+                parse_frame(&frame(&watcher, SVC_OK, EVT_NONE), STALE_AFTER_S),
+                cannot_tell("the watcher's time is ahead of the box's clock"),
+                "{age}",
+            );
+        }
     }
 
     #[test]
@@ -405,7 +424,7 @@ mod tests {
             ("missing", "no watcher on the box"),
             ("nostatus", "the watcher has written nothing"),
             ("notime", "the watcher's file has no time"),
-            ("other", "the reply had no watcher section"),
+            ("weird", "the watcher section was unreadable"),
         ];
 
         for (code, why) in cases {
@@ -417,6 +436,16 @@ mod tests {
                 "fail:{code}",
             );
         }
+    }
+
+    #[test]
+    fn a_watcher_status_neither_ok_nor_fail_is_unreadable() {
+        let watcher = "--- section:watcher status:okay ---\nage_s=60\n";
+
+        assert_eq!(
+            parse_frame(&frame(watcher, SVC_OK, EVT_NONE), STALE_AFTER_S),
+            cannot_tell("the watcher section was unreadable"),
+        );
     }
 
     #[test]
@@ -512,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn a_negative_age_is_zero() {
+    fn a_negative_event_age_is_drawn_as_zero_and_leaves_the_box_up() {
         let evt = "--- section:evt status:ok ---\n-5\t2026-12-25 08:00:00  plex  DOWN -> UP\n";
 
         assert_eq!(

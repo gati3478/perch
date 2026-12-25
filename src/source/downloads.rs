@@ -1,6 +1,6 @@
 //! qBittorrent, through the tunnel: what is downloading and what arrived.
 
-use super::{curl_with_secret_header, first_line};
+use super::{CurlFailure, curl_with_secret_header, secret_line};
 use crate::config::DownloadsConfig;
 use crate::runner::Runner;
 use serde_json::Value;
@@ -18,7 +18,13 @@ const ACTIVE_STATES: [&str; 7] = [
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadsState {
-    Counts { active: usize, arrived_today: usize },
+    Counts {
+        active: usize,
+        arrived_today: usize,
+    },
+    /// A request through the tunnel got no answer: the path is down.
+    NoAnswer,
+    /// Something on this device or in the answer could not be read.
     CannotTell(String),
 }
 
@@ -26,12 +32,14 @@ pub enum DownloadsState {
 pub fn read(runner: &dyn Runner, config: &DownloadsConfig, midnight_s: i64) -> DownloadsState {
     let cannot_tell = |why: &str| DownloadsState::CannotTell(why.to_owned());
 
-    let Some(key) = first_line(&config.key_file) else {
+    let Some(key) = secret_line(&config.key_file) else {
         return cannot_tell("no qBittorrent key");
     };
     let header = format!("Authorization: Bearer {key}");
-    let Some(body) = curl_with_secret_header(runner, &config.url, &header) else {
-        return cannot_tell("no answer from qBittorrent");
+    let body = match curl_with_secret_header(runner, &config.url, &header) {
+        Ok(body) => body,
+        Err(CurlFailure::NoAnswer) => return DownloadsState::NoAnswer,
+        Err(CurlFailure::NotInstalled) => return cannot_tell("curl is not installed"),
     };
     let Ok(Value::Array(torrents)) = serde_json::from_str::<Value>(&body) else {
         return cannot_tell("qBittorrent's answer was not a list");

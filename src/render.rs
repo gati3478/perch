@@ -6,9 +6,12 @@ use crate::source::downloads::DownloadsState;
 use crate::source::feeds::FeedsState;
 use crate::source::seedbox::{BoxState, Report};
 use crate::source::tunnel::TunnelState;
+use std::num::IntErrorKind;
 
 /// The device's own terminal width, for output that has none.
 const DEFAULT_WIDTH: usize = 97;
+/// The widest `$COLUMNS` taken; a line is built in memory at its width.
+const MAX_WIDTH: usize = 500;
 const LABEL_WIDTH: usize = 7;
 /// Columns kept free right of a right part.
 const RIGHT_MARGIN: usize = 1;
@@ -24,10 +27,15 @@ const HOUR_S: u64 = 60 * MINUTE_S;
 const DAY_S: u64 = 24 * HOUR_S;
 const DECIWATTS_PER_WATT: u64 = 10;
 
-/// `$COLUMNS` when a positive integer, else the terminal's, else 97.
+/// `$COLUMNS` when a positive integer, at most 500, else the terminal's,
+/// else 97.
 pub fn width(columns: Option<&str>, terminal: Option<u16>) -> usize {
     columns
-        .and_then(|columns| columns.trim().parse::<usize>().ok())
+        .and_then(|columns| match columns.trim().parse::<usize>() {
+            Ok(columns) => Some(columns.min(MAX_WIDTH)),
+            Err(error) if *error.kind() == IntErrorKind::PosOverflow => Some(MAX_WIDTH),
+            Err(_) => None,
+        })
         .filter(|columns| *columns > 0)
         .or_else(|| terminal.filter(|columns| *columns > 0).map(usize::from))
         .unwrap_or(DEFAULT_WIDTH)
@@ -57,6 +65,8 @@ enum Style {
     Plain,
     Dim,
     Fault,
+    /// Painted plain, but part of the fault before it, e.g. a cannot-tell's why.
+    Detail,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +96,10 @@ impl Line {
         self.push(Style::Fault, text)
     }
 
+    fn detail(self, text: impl Into<String>) -> Self {
+        self.push(Style::Detail, text)
+    }
+
     fn append(mut self, other: Line) -> Self {
         self.0.extend(other.0);
         self
@@ -93,6 +107,26 @@ impl Line {
 
     fn width(&self) -> usize {
         self.0.iter().map(|span| span.text.chars().count()).sum()
+    }
+
+    /// The width up to the end of its last span that is not plain: the
+    /// label and every fault, which a cut must not reach.
+    fn kept_width(&self) -> usize {
+        let kept = self
+            .0
+            .iter()
+            .rposition(|span| span.style != Style::Plain)
+            .map_or(0, |last| last + 1);
+
+        self.0[..kept]
+            .iter()
+            .map(|span| span.text.chars().count())
+            .sum()
+    }
+
+    /// Whether it can be fitted to `room` without cutting what it keeps.
+    fn fits_in(&self, room: usize) -> bool {
+        self.width() <= room || self.kept_width() + ELLIPSIS.chars().count() <= room
     }
 
     /// Cut to `width` characters, with … at the cut.
@@ -135,29 +169,30 @@ fn label(name: &str) -> Line {
         .plain(" ")
 }
 
-/// `left` with `right` right-aligned before a one-column margin; when the
-/// right part leaves no room, it follows two spaces and the whole is cut.
+/// `left` with `right` right-aligned before a one-column margin. The left
+/// says what is wrong, so it wins: the right part stays only while the left's
+/// label and faults fit beside it, and only the rest of the left is cut for
+/// it. Otherwise the right part is dropped whole and the left is cut alone.
 fn row(left: Line, right: Option<Line>, width: usize) -> Line {
-    let Some(right) = right else {
+    let beside = right.and_then(|right| {
+        let room = width.checked_sub(RIGHT_MARGIN + right.width() + RIGHT_GAP)?;
+        left.fits_in(room).then_some((right, room))
+    });
+    let Some((right, room)) = beside else {
         return left.fit(width);
     };
 
-    match width.checked_sub(RIGHT_MARGIN + right.width() + RIGHT_GAP) {
-        Some(room) => {
-            let left = left.fit(room);
-            let pad = room - left.width() + RIGHT_GAP;
-            left.plain(" ".repeat(pad))
-                .append(right)
-                .plain(" ".repeat(RIGHT_MARGIN))
-        }
-        None => left.plain(" ".repeat(RIGHT_GAP)).append(right).fit(width),
-    }
+    let left = left.fit(room);
+    let pad = room - left.width() + RIGHT_GAP;
+    left.plain(" ".repeat(pad))
+        .append(right)
+        .plain(" ".repeat(RIGHT_MARGIN))
 }
 
 fn cannot_tell(why: &str) -> Line {
     Line::default()
         .fault("cannot tell")
-        .plain(format!(": {why}"))
+        .detail(format!(": {why}"))
 }
 
 fn box_parts(glance: &Glance) -> (Line, Option<Line>) {
@@ -204,11 +239,12 @@ fn down_parts(glance: &Glance) -> (Line, Line) {
             active,
             arrived_today,
         } => Line::default().plain(format!("{active} active · {arrived_today} arrived today")),
+        DownloadsState::NoAnswer => cannot_tell("no answer from qBittorrent"),
         DownloadsState::CannotTell(why) => cannot_tell(why),
     };
     let right = match glance.feeds {
         FeedsState::Unread(count) => Line::default().plain(format!("feeds {count} unread")),
-        FeedsState::Unknown => Line::default().plain("feeds ").fault("?"),
+        FeedsState::NoAnswer | FeedsState::Unknown => Line::default().plain("feeds ").fault("?"),
     };
 
     (text, right)
@@ -330,6 +366,15 @@ mod tests {
     }
 
     #[test]
+    fn columns_past_500_are_500() {
+        assert_eq!(width(Some("500"), None), 500);
+        assert_eq!(width(Some("501"), None), 500);
+        assert_eq!(width(Some("100000000000"), None), 500);
+        assert_eq!(width(Some("18446744073709551615"), None), 500);
+        assert_eq!(width(Some("99999999999999999999999"), Some(80)), 500);
+    }
+
+    #[test]
     fn all_well_at_97() {
         assert_eq!(
             render(&well(), 97, false),
@@ -360,6 +405,62 @@ mod tests {
         let lines = render(&well(), 18, false);
 
         assert_eq!(lines[1], " down    2 active…");
+    }
+
+    fn restarted() -> Glance {
+        Glance {
+            seedbox: BoxState::Down {
+                names: [
+                    "plex",
+                    "qbittorrent",
+                    "radarr",
+                    "sonarr",
+                    "screen:unpackerr",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                report: Report {
+                    checked_s: 0,
+                    last: None,
+                },
+            },
+            ..well()
+        }
+    }
+
+    #[test]
+    fn at_a_narrow_width_the_fault_wins_over_the_right_part() {
+        let lines = render(&restarted(), 20, false);
+
+        assert_eq!(lines[0], " box     DOWN: plex…");
+        assert_eq!(lines[1], " down    2 active ·…");
+        assert!(
+            lines.iter().all(|line| line.chars().count() <= 20),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_right_part_is_dropped_before_a_fault_on_the_left_is_cut() {
+        let glance = Glance {
+            tunnel: TunnelState::Retrying,
+            downloads: DownloadsState::CannotTell("no qBittorrent key".to_owned()),
+            feeds: FeedsState::Unknown,
+            ..well()
+        };
+
+        assert_eq!(
+            render(&glance, 45, false)[0],
+            " box     8 up · tunnel down · retrying · las…"
+        );
+        assert_eq!(
+            render(&glance, 50, false)[1],
+            " down    cannot tell: no qBittorrent key  feeds ? "
+        );
+        assert_eq!(
+            render(&glance, 49, false)[1],
+            " down    cannot tell: no qBittorrent key"
+        );
     }
 
     #[test]

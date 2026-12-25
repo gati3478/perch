@@ -60,6 +60,6 @@ fn version_names_perch_smoke() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(output.stdout).expect("utf-8"),
-        "perch-smoke 0.1.0\n"
+        "perch-smoke 0.1.1\n"
     );
 }
