@@ -1,0 +1,46 @@
+[package]
+name = "perch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A three-line status glance of a seedbox, its paths and this device, printed once with an exit code."
+license = "MIT"
+readme = "README.md"
+keywords = ["cli", "status", "seedbox", "glance"]
+categories = ["command-line-utilities"]
+
+# One package: the library holds every layer, `perch` and `perch-smoke` wire it.
+
+[[bin]]
+name = "perch"
+path = "src/main.rs"
+
+[[bin]]
+name = "perch-smoke"
+path = "src/bin/perch-smoke.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# No `strip`: with `--target` it trips a cargo finalize bug on the release
+# runners (`failed to remove file .../deps/<bin>`).
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.29.0"
+jiff = "1.1.1"
+notify = "9.0.1"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+tempfile = "3.27.0"

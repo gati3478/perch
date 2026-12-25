@@ -1,0 +1,87 @@
+name: Release
+
+# Builds the static aarch64 Linux binaries and attaches them to a GitHub
+# Release. Triggered by pushing a version tag (e.g. `v0.1.0`), or from the
+# Actions tab via "Run workflow" with the tag picked in the ref dropdown.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Both jobs create / write the Release, so they need write access.
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The Release is created once, up front; the build job only uploads to it.
+  create-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Create release if absent
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — reusing it."
+          else
+            # 0.x tags are pre-releases; 1.0.0+ ship as full releases.
+            prerelease=""
+            case "$TAG" in v0.*) prerelease="--prerelease" ;; esac
+            gh release create "$TAG" --verify-tag --title "perch $TAG" --generate-notes $prerelease
+          fi
+
+  upload:
+    name: ${{ matrix.target }}
+    needs: create-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Statically linked against musl, so the binary has no glibc
+          # version dependency on the device.
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          key: ${{ matrix.target }}
+
+      # The runner has no musl linker (`error: linker 'cc' not found`); this
+      # sets up the cross C toolchain and CARGO_TARGET_*_LINKER.
+      - name: Set up cross toolchain
+        uses: taiki-e/setup-cross-toolchain-action@3d9770ce98eb7dbcf378563182a5e8031165f75b # v1.41.0
+        with:
+          target: ${{ matrix.target }}
+
+      # Builds both binaries, archives them with README + LICENSE, writes a
+      # SHA-256 checksum file, and uploads both to the release above.
+      - name: Build and upload
+        uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
+        with:
+          bin: perch,perch-smoke
+          target: ${{ matrix.target }}
+          archive: perch-$tag-$target
+          include: README.md,LICENSE
+          checksum: sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

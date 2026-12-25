@@ -1,0 +1,20 @@
+schema=1
+--- section:watcher status:ok ---
+age_s=0
+--- section:svc status:ok ---
+plex             DOWN http:000
+qbittorrent      DOWN http:000
+radarr           DOWN http:000
+sonarr           DOWN http:000
+prowlarr         UP   http:302
+miniflux         UP   http:200
+postgres         UP   socket
+screen:unpackerr DOWN screen
+--- section:evt status:ok ---
+95999	2026-12-24 15:10:01  miniflux         DOWN -> UP (http 200)
+0	2026-12-25 17:50:00  plex             UP -> DOWN (http 000)
+0	2026-12-25 17:50:00  qbittorrent      UP -> DOWN (http 000)
+0	2026-12-25 17:50:00  radarr           UP -> DOWN (http 000)
+0	2026-12-25 17:50:00  sonarr           UP -> DOWN (http 000)
+0	2026-12-25 17:50:00  screen:unpackerr UP -> DOWN
+--- end ---
