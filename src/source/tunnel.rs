@@ -1,6 +1,6 @@
 //! The tunnel to the box: a systemd --user unit on this device.
 
-use super::LOCAL_DEADLINE;
+use super::{LOCAL_DEADLINE, SUCCESS};
 use crate::config::TunnelConfig;
 use crate::runner::{Outcome, Runner};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -28,8 +28,31 @@ pub fn read(runner: &dyn Runner, config: &TunnelConfig) -> TunnelState {
     read_with(runner, config, &knock)
 }
 
+/// Clears the unit's failed state and its restart count, so the start that
+/// follows is drawn as a first one, then restarts it. Whether systemd took
+/// the restart.
+pub fn restart(runner: &dyn Runner, config: &TunnelConfig) -> bool {
+    let unit = config.unit.as_str();
+    runner.run(
+        "systemctl",
+        &["--user", "reset-failed", unit],
+        None,
+        LOCAL_DEADLINE,
+    );
+
+    matches!(
+        runner.run(
+            "systemctl",
+            &["--user", "restart", unit],
+            None,
+            LOCAL_DEADLINE
+        ),
+        Outcome::Exited { code: SUCCESS, .. }
+    )
+}
+
 /// Whether something accepts a TCP connection on 127.0.0.1:`port`.
-fn knock(port: u16) -> bool {
+pub(crate) fn knock(port: u16) -> bool {
     let forward = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 
     TcpStream::connect_timeout(&forward, KNOCK_TIMEOUT).is_ok()
@@ -78,11 +101,12 @@ fn read_with(
 
 #[cfg(test)]
 mod tests {
-    use super::{TunnelState, knock, read_with};
+    use super::{TunnelState, knock, read_with, restart};
     use crate::config::TunnelConfig;
     use crate::runner::{Outcome, Runner};
     use std::cell::Cell;
     use std::net::TcpListener;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     const PORT: u16 = 8080;
@@ -123,6 +147,7 @@ mod tests {
     #[test]
     fn active_with_its_forward_listening_is_ok() {
         assert_eq!(read_as("active", "0", true), (TunnelState::Ok, 1));
+        assert_eq!(read_as("active", "40", true), (TunnelState::Ok, 1));
     }
 
     #[test]
@@ -157,5 +182,66 @@ mod tests {
             .port();
 
         assert!(!knock(port));
+    }
+
+    /// Answers `systemctl reset-failed` and `restart` with their own exit
+    /// codes and keeps each call's arguments.
+    struct Units {
+        reset_failed: i32,
+        restart: i32,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Runner for Units {
+        fn run(&self, program: &str, args: &[&str], _: Option<&str>, _: Duration) -> Outcome {
+            assert_eq!(program, "systemctl");
+            self.calls.lock().expect("lock").push(args.join(" "));
+            let code = if args.contains(&"restart") {
+                self.restart
+            } else {
+                self.reset_failed
+            };
+
+            Outcome::Exited {
+                code,
+                stdout: String::new(),
+            }
+        }
+    }
+
+    fn restart_as(reset_failed: i32, restart_code: i32) -> (bool, Vec<String>) {
+        let units = Units {
+            reset_failed,
+            restart: restart_code,
+            calls: Mutex::new(Vec::new()),
+        };
+        let restarted = restart(&units, &config());
+
+        (restarted, units.calls.into_inner().expect("lock"))
+    }
+
+    #[test]
+    fn a_restart_clears_the_failed_state_first() {
+        assert_eq!(
+            restart_as(0, 0),
+            (
+                true,
+                vec![
+                    "--user reset-failed tunnel".to_owned(),
+                    "--user restart tunnel".to_owned()
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn a_restart_is_asked_for_even_when_there_was_no_failed_state_to_clear() {
+        assert!(restart_as(1, 0).0);
+        assert_eq!(restart_as(1, 0).1.len(), 2);
+    }
+
+    #[test]
+    fn a_restart_systemd_refused_is_said() {
+        assert!(!restart_as(0, 5).0);
     }
 }

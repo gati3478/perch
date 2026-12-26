@@ -16,12 +16,13 @@ pub enum BoxState {
 pub struct Report {
     /// Seconds since the box's watcher last checked its services.
     pub checked_s: u64,
-    pub last: Option<LastEvent>,
+    /// The reply's transitions with a readable age, newest first.
+    pub recent: Vec<Transition>,
 }
 
-/// The box's latest transition with a readable age.
+/// A service going down or coming up, e.g. `miniflux DOWN -> UP`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LastEvent {
+pub struct Transition {
     pub text: String,
     pub age_s: u64,
 }
@@ -51,6 +52,8 @@ const EVENTS: &str = "evt";
 const AGE_KEY: &str = "age_s=";
 const STATE_UP: &str = "UP";
 const STATE_DOWN: &str = "DOWN";
+/// What makes an event line a transition.
+const TRANSITIONS: [&str; 2] = ["UP -> DOWN", "DOWN -> UP"];
 /// `2026-12-24 15:10:01`, which opens an event line after its age.
 const EVENT_TIME_LEN: usize = 19;
 const HTTP_SUFFIX: &str = " (http ";
@@ -138,9 +141,10 @@ fn parse_frame(text: &str, stale_after_s: u64) -> BoxState {
 
     let report = Report {
         checked_s: age_s,
-        last: find(EVENTS)
+        recent: find(EVENTS)
             .filter(|section| section.is_ok())
-            .and_then(last_event),
+            .map(transitions)
+            .unwrap_or_default(),
     };
     let down: Vec<String> = services
         .iter()
@@ -223,16 +227,27 @@ fn service(line: &str) -> Option<(&str, &str)> {
     Some((name, state))
 }
 
-/// The last event line whose age is a number.
-fn last_event(section: &Section<'_>) -> Option<LastEvent> {
-    section.lines().rev().find_map(|line| {
-        let (age, rest) = line.split_once('\t')?;
-        let age_s = u64::try_from(age.trim().parse::<i64>().ok()?).unwrap_or(0);
-        let text = squeeze(rest.get(EVENT_TIME_LEN..)?);
-        let text = strip_http_code(&text).to_owned();
+/// The section's transitions, newest first: the collector writes its lines
+/// oldest first.
+fn transitions(section: &Section<'_>) -> Vec<Transition> {
+    section.lines().rev().filter_map(transition).collect()
+}
 
-        Some(LastEvent { text, age_s })
-    })
+/// `<age>\t<time>  <text>` → a transition, none unless its age is a number
+/// and its text says a service went down or came up.
+fn transition(line: &str) -> Option<Transition> {
+    let (age, rest) = line.split_once('\t')?;
+    let age_s = u64::try_from(age.trim().parse::<i64>().ok()?).unwrap_or(0);
+    let text = squeeze(rest.get(EVENT_TIME_LEN..)?);
+    let text = strip_http_code(&text);
+
+    TRANSITIONS
+        .iter()
+        .any(|transition| text.contains(transition))
+        .then(|| Transition {
+            text: text.to_owned(),
+            age_s,
+        })
 }
 
 fn squeeze(text: &str) -> String {
@@ -253,7 +268,7 @@ fn strip_http_code(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoxState, LastEvent, Report, parse_frame, read};
+    use super::{BoxState, Report, Transition, parse_frame, read};
     use crate::config::BoxConfig;
     use crate::runner::{Outcome, Runner};
     use std::sync::Mutex;
@@ -273,11 +288,11 @@ mod tests {
         BoxState::CannotTell(why.to_owned())
     }
 
-    fn last(text: &str, age_s: u64) -> Option<LastEvent> {
-        Some(LastEvent {
+    fn transition(text: &str, age_s: u64) -> Transition {
+        Transition {
             text: text.to_owned(),
             age_s,
-        })
+        }
     }
 
     fn frame(watcher: &str, svc: &str, evt: &str) -> String {
@@ -296,7 +311,11 @@ mod tests {
                 count: 8,
                 report: Report {
                     checked_s: 420,
-                    last: last("miniflux DOWN -> UP", 95999)
+                    recent: vec![
+                        transition("miniflux DOWN -> UP", 95999),
+                        transition("miniflux UP -> DOWN", 96599),
+                        transition("qbittorrent DOWN -> UP", 746399),
+                    ],
                 },
             },
         );
@@ -318,7 +337,12 @@ mod tests {
                 names: vec!["qbittorrent".to_owned()],
                 report: Report {
                     checked_s: 420,
-                    last: last("qbittorrent UP -> DOWN", 599)
+                    recent: vec![
+                        transition("qbittorrent UP -> DOWN", 599),
+                        transition("miniflux DOWN -> UP", 95999),
+                        transition("miniflux UP -> DOWN", 96599),
+                        transition("qbittorrent DOWN -> UP", 746399),
+                    ],
                 },
             },
         );
@@ -340,7 +364,14 @@ mod tests {
                 .to_vec(),
                 report: Report {
                     checked_s: 0,
-                    last: last("screen:unpackerr UP -> DOWN", 0)
+                    recent: vec![
+                        transition("screen:unpackerr UP -> DOWN", 0),
+                        transition("sonarr UP -> DOWN", 0),
+                        transition("radarr UP -> DOWN", 0),
+                        transition("qbittorrent UP -> DOWN", 0),
+                        transition("plex UP -> DOWN", 0),
+                        transition("miniflux DOWN -> UP", 95999),
+                    ],
                 },
             },
         );
@@ -500,7 +531,7 @@ mod tests {
                 count: 2,
                 report: Report {
                     checked_s: 60,
-                    last: last("plex UP -> DOWN", 60)
+                    recent: vec![transition("plex UP -> DOWN", 60)],
                 },
             },
         );
@@ -518,14 +549,14 @@ mod tests {
                 count: 2,
                 report: Report {
                     checked_s: 60,
-                    last: last("plex DOWN -> UP", 7200)
+                    recent: vec![transition("plex DOWN -> UP", 7200)],
                 },
             },
         );
     }
 
     #[test]
-    fn only_unknown_ages_give_no_last_event() {
+    fn only_unknown_ages_give_no_transition() {
         let evt = "--- section:evt status:ok ---\n?\tgarbled line\n";
 
         assert_eq!(
@@ -534,7 +565,7 @@ mod tests {
                 count: 2,
                 report: Report {
                     checked_s: 60,
-                    last: None
+                    recent: Vec::new(),
                 }
             },
         );
@@ -550,7 +581,61 @@ mod tests {
                 count: 2,
                 report: Report {
                     checked_s: 60,
-                    last: last("plex DOWN -> UP", 0)
+                    recent: vec![transition("plex DOWN -> UP", 0)],
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn an_event_that_is_no_transition_is_passed_over() {
+        let evt = "--- section:evt status:ok ---\n\
+                   7200\t2026-12-25 08:00:00  plex             DOWN -> UP (http 200)\n\
+                   600\t2026-12-25 09:50:00  watcher restarted\n\
+                   60\t2026-12-25 09:59:00  plex             UP -> UP (http 200)\n";
+
+        assert_eq!(
+            parse_frame(&frame(WATCHER_OK, SVC_OK, evt), STALE_AFTER_S),
+            BoxState::Up {
+                count: 2,
+                report: Report {
+                    checked_s: 60,
+                    recent: vec![transition("plex DOWN -> UP", 7200)],
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn a_service_name_with_a_colon_is_kept_whole() {
+        let evt = "--- section:evt status:ok ---\n\
+                   120\t2026-12-25 09:58:00  screen:proxy     UP -> DOWN\n\
+                   ?\t2026-12-25 09:59:00  screen:proxy     DOWN -> UP\n";
+
+        assert_eq!(
+            parse_frame(&frame(WATCHER_OK, SVC_OK, evt), STALE_AFTER_S),
+            BoxState::Up {
+                count: 2,
+                report: Report {
+                    checked_s: 60,
+                    recent: vec![transition("screen:proxy UP -> DOWN", 120)],
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn a_failed_evt_section_gives_no_transition() {
+        let evt =
+            "--- section:evt status:fail:nolog ---\n60\t2026-12-25 09:59:00  plex  UP -> DOWN\n";
+
+        assert_eq!(
+            parse_frame(&frame(WATCHER_OK, SVC_OK, evt), STALE_AFTER_S),
+            BoxState::Up {
+                count: 2,
+                report: Report {
+                    checked_s: 60,
+                    recent: Vec::new(),
                 },
             },
         );

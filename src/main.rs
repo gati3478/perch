@@ -3,13 +3,15 @@ use perch::config;
 use perch::glance::{self, Glance};
 use perch::render;
 use perch::runner::SystemRunner;
+use perch::screen::shell;
 use perch::source::device::SysfsBattery;
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// The exit code of a run that could not start: no config, a bad one, no HOME.
+/// The exit code of a run that could not start: no config, a bad one, no
+/// HOME, or for `--watch` no terminal.
 const SETUP_FAILED: u8 = 2;
 
 /// Prints a three-line glance of the seedbox, the paths to it and this
@@ -21,11 +23,20 @@ struct Args {
     /// The config file [default: $XDG_CONFIG_HOME/perch/config.toml, else ~/.config/perch/config.toml]
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+
+    /// Stay up as a screen that reads again on its own; ends on Ctrl+C or a
+    /// signal, with 0
+    #[arg(long)]
+    watch: bool,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
 
+    if args.watch && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        eprintln!("perch: --watch needs a terminal on stdin and stdout");
+        return ExitCode::from(SETUP_FAILED);
+    }
     let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
         eprintln!("perch: HOME is not set");
         return ExitCode::from(SETUP_FAILED);
@@ -40,6 +51,16 @@ fn main() -> ExitCode {
             return ExitCode::from(SETUP_FAILED);
         }
     };
+
+    if args.watch {
+        return match shell::run(config, home) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("perch: cannot take over the terminal: {error}");
+                ExitCode::from(SETUP_FAILED)
+            }
+        };
+    }
 
     let battery = SysfsBattery::new(config.device.power_supply.clone());
     let glance = Glance::gather(

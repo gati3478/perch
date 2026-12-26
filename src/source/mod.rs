@@ -6,6 +6,8 @@
 pub mod device;
 pub mod downloads;
 pub mod feeds;
+pub mod panel;
+pub mod reach;
 pub mod seedbox;
 pub mod tunnel;
 

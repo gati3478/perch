@@ -5,6 +5,7 @@ use crate::runner::{Outcome, Runner};
 use crate::text::sanitize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const BATTERY_SUFFIX: &str = "-battery";
 const CAPACITY: &str = "capacity";
@@ -15,6 +16,11 @@ const MICROWATTS_PER_DECIWATT: u64 = 100_000;
 const HALF_A_DECIWATT: u64 = 50_000;
 const ACTIVE_WIFI: &str = "yes:";
 const TAILNET_RUNNING: &str = "Running";
+/// How long a reconnect may take, the radio and the device list included.
+const RECONNECT_DEADLINE: Duration = Duration::from_secs(20);
+const WIFI_TYPE: &str = "wifi";
+/// What nmcli would read as the start of an option.
+const OPTION_PREFIX: char = '-';
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceState {
@@ -156,6 +162,39 @@ fn wifi(runner: &dyn Runner) -> WifiState {
         .map_or(WifiState::Down, WifiState::Signal)
 }
 
+/// Turns the radio on and connects the first Wi-Fi device, as nmcli lists
+/// them. What became of it is for the next read to say.
+pub fn reconnect_wifi(runner: &dyn Runner) {
+    let until = Instant::now() + RECONNECT_DEADLINE;
+    runner.run("nmcli", &["radio", "wifi", "on"], None, LOCAL_DEADLINE);
+
+    let Outcome::Exited {
+        code: SUCCESS,
+        stdout,
+    } = runner.run(
+        "nmcli",
+        &["-t", "-f", "DEVICE,TYPE", "device"],
+        None,
+        LOCAL_DEADLINE,
+    )
+    else {
+        return;
+    };
+    let device = stdout.lines().find_map(|line| {
+        let (device, kind) = line.rsplit_once(':')?;
+        let usable = kind == WIFI_TYPE && !device.is_empty() && !device.starts_with(OPTION_PREFIX);
+
+        usable.then_some(device)
+    });
+    let left = until.saturating_duration_since(Instant::now());
+
+    if let Some(device) = device
+        && !left.is_zero()
+    {
+        runner.run("nmcli", &["device", "connect", device], None, left);
+    }
+}
+
 fn tailnet(runner: &dyn Runner) -> TailnetState {
     let args = ["status", "--json", "--self", "--peers=false"];
     let Outcome::Exited { stdout, .. } = runner.run("tailscale", &args, None, LOCAL_DEADLINE)
@@ -170,5 +209,112 @@ fn tailnet(runner: &dyn Runner) -> TailnetState {
         Value::String(state) if state == TAILNET_RUNNING => TailnetState::Up,
         Value::Null => TailnetState::Unknown,
         _ => TailnetState::Down,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reconnect_wifi;
+    use crate::runner::{Outcome, Runner};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// Answers `nmcli -t -f DEVICE,TYPE device` with `devices`, everything
+    /// else with success, and keeps each call's arguments and deadline.
+    struct Nmcli {
+        devices: Outcome,
+        calls: Mutex<Vec<(String, Duration)>>,
+    }
+
+    impl Runner for Nmcli {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _: Option<&str>,
+            deadline: Duration,
+        ) -> Outcome {
+            assert_eq!(program, "nmcli");
+            let args = args.join(" ");
+            self.calls
+                .lock()
+                .expect("lock")
+                .push((args.clone(), deadline));
+
+            if args == "-t -f DEVICE,TYPE device" {
+                self.devices.clone()
+            } else {
+                Outcome::Exited {
+                    code: 0,
+                    stdout: String::new(),
+                }
+            }
+        }
+    }
+
+    fn reconnect_as(devices: Outcome) -> Vec<(String, Duration)> {
+        let nmcli = Nmcli {
+            devices,
+            calls: Mutex::new(Vec::new()),
+        };
+        reconnect_wifi(&nmcli);
+
+        nmcli.calls.into_inner().expect("lock")
+    }
+
+    fn listed(stdout: &str) -> Outcome {
+        Outcome::Exited {
+            code: 0,
+            stdout: stdout.to_owned(),
+        }
+    }
+
+    #[test]
+    fn turns_the_radio_on_and_connects_the_first_wifi_device() {
+        let calls = reconnect_as(listed(
+            "eth0:ethernet\np2p-dev-wlan0:wifi-p2p\nwlan0:wifi\nwlan1:wifi\nlo:loopback\n",
+        ));
+        let args: Vec<&str> = calls.iter().map(|(args, _)| args.as_str()).collect();
+
+        assert_eq!(
+            args,
+            [
+                "radio wifi on",
+                "-t -f DEVICE,TYPE device",
+                "device connect wlan0"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_connect_has_what_is_left_of_20_s() {
+        let calls = reconnect_as(listed("wlan0:wifi\n"));
+        let connect = calls.last().expect("a connect").1;
+
+        assert!(connect > Duration::from_secs(19), "{connect:?}");
+        assert!(connect <= Duration::from_secs(20), "{connect:?}");
+    }
+
+    #[test]
+    fn no_wifi_device_connects_nothing() {
+        for devices in [
+            listed("eth0:ethernet\np2p-dev-wlan0:wifi-p2p\n"),
+            listed(""),
+            listed("-oops:wifi\n"),
+            Outcome::Exited {
+                code: 8,
+                stdout: "wlan0:wifi\n".to_owned(),
+            },
+            Outcome::TimedOut,
+        ] {
+            let calls = reconnect_as(devices.clone());
+
+            assert!(
+                calls
+                    .iter()
+                    .all(|(args, _)| !args.starts_with("device connect")),
+                "{devices:?}: {calls:?}"
+            );
+        }
     }
 }

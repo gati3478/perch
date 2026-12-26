@@ -1,6 +1,6 @@
 name: Release
 
-# Builds the static aarch64 Linux binaries and attaches them to a GitHub
+# Builds the static aarch64 Linux binary and attaches it to a GitHub
 # Release. Triggered by pushing a version tag (e.g. `v0.1.0`), or from the
 # Actions tab via "Run workflow" with the tag picked in the ref dropdown.
 on:
@@ -73,12 +73,12 @@ jobs:
         with:
           target: ${{ matrix.target }}
 
-      # Builds both binaries, archives them with README + LICENSE, writes a
+      # Builds the binary, archives it with README + LICENSE, writes a
       # SHA-256 checksum file, and uploads both to the release above.
       - name: Build and upload
         uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
         with:
-          bin: perch,perch-smoke
+          bin: perch
           target: ${{ matrix.target }}
           archive: perch-$tag-$target
           include: README.md,LICENSE

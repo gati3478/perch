@@ -1,5 +1,6 @@
 //! The config file, `~/.config/perch/config.toml` by default.
 
+use crate::text::drop_controls;
 use serde::Deserialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,13 @@ const OPTION_PREFIX: char = '-';
 const HTTP_SCHEMES: [&str; 2] = ["http://", "https://"];
 const DEFAULT_GRACE_RESTARTS: u64 = 3;
 const DEFAULT_POWER_SUPPLY: &str = "/sys/class/power_supply";
+const DEFAULT_LOCAL_EVERY_S: u64 = 30;
+const DEFAULT_NET_EVERY_S: u64 = 300;
+const DEFAULT_RECENT_WITHIN_S: u64 = 86400;
+const DEFAULT_BACKLIGHT: &str = "/sys/class/backlight";
+const INTERVALS_S: std::ops::RangeInclusive<u64> = 1..=3600;
+/// The screen's own keys, which no menu entry may take.
+const OWN_KEYS: [char; 3] = ['r', 't', 'w'];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -25,6 +33,7 @@ pub struct Config {
     pub downloads: DownloadsConfig,
     pub feeds: FeedsConfig,
     pub device: DeviceConfig,
+    pub screen: ScreenConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +74,38 @@ pub struct DeviceConfig {
     pub power_supply: PathBuf,
 }
 
+/// What `--watch` draws and how often it reads; the one-shot reads none of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenConfig {
+    /// The window's title.
+    pub title: String,
+    pub local_every_s: u64,
+    pub net_every_s: u64,
+    /// A transition older than this is not drawn.
+    pub recent_within_s: u64,
+    pub hint: String,
+    pub menu: Vec<MenuEntry>,
+    pub go_to: Vec<GoTo>,
+    /// The directory whose first `*/bl_power` says whether the panel is lit.
+    pub backlight: PathBuf,
+}
+
+/// A place to go, by a key another program handles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub key: char,
+    pub label: String,
+    /// An alias in ~/.ssh/config whose port must answer for the entry to be lit.
+    pub ssh_host: Option<String>,
+}
+
+/// The tab that manages a service, named while that service is down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoTo {
+    pub service: String,
+    pub tab: String,
+}
+
 #[derive(Debug)]
 pub enum ConfigError {
     Missing(PathBuf),
@@ -92,6 +133,8 @@ struct RawConfig {
     feeds: RawFeeds,
     #[serde(default)]
     device: RawDevice,
+    #[serde(default)]
+    screen: RawScreen,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +182,73 @@ impl Default for RawDevice {
             power_supply: default_power_supply(),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScreen {
+    #[serde(default)]
+    title: String,
+    #[serde(default = "default_local_every_s")]
+    local_every_s: u64,
+    #[serde(default = "default_net_every_s")]
+    net_every_s: u64,
+    #[serde(default = "default_recent_within_s")]
+    recent_within_s: u64,
+    #[serde(default)]
+    hint: String,
+    #[serde(default)]
+    menu: Vec<RawMenuEntry>,
+    #[serde(default)]
+    go_to: Vec<RawGoTo>,
+    #[serde(default = "default_backlight")]
+    backlight: String,
+}
+
+impl Default for RawScreen {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            local_every_s: DEFAULT_LOCAL_EVERY_S,
+            net_every_s: DEFAULT_NET_EVERY_S,
+            recent_within_s: DEFAULT_RECENT_WITHIN_S,
+            hint: String::new(),
+            menu: Vec::new(),
+            go_to: Vec::new(),
+            backlight: default_backlight(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMenuEntry {
+    key: String,
+    label: String,
+    ssh_host: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGoTo {
+    service: String,
+    tab: String,
+}
+
+fn default_local_every_s() -> u64 {
+    DEFAULT_LOCAL_EVERY_S
+}
+
+fn default_net_every_s() -> u64 {
+    DEFAULT_NET_EVERY_S
+}
+
+fn default_recent_within_s() -> u64 {
+    DEFAULT_RECENT_WITHIN_S
+}
+
+fn default_backlight() -> String {
+    DEFAULT_BACKLIGHT.to_owned()
 }
 
 fn default_box_deadline_s() -> u64 {
@@ -202,6 +312,7 @@ fn parse(text: &str, home: &Path) -> Result<Config, String> {
     if !is_http(&raw.downloads.url) {
         return Err("downloads.url must start with http:// or https://".to_owned());
     }
+    let screen = screen(raw.screen, home)?;
 
     Ok(Config {
         seedbox: BoxConfig {
@@ -225,7 +336,85 @@ fn parse(text: &str, home: &Path) -> Result<Config, String> {
         device: DeviceConfig {
             power_supply: expand_home(&raw.device.power_supply, home),
         },
+        screen,
     })
+}
+
+fn screen(raw: RawScreen, home: &Path) -> Result<ScreenConfig, String> {
+    for (key, value) in [
+        ("screen.local_every_s", raw.local_every_s),
+        ("screen.net_every_s", raw.net_every_s),
+    ] {
+        if !INTERVALS_S.contains(&value) {
+            return Err(format!(
+                "{key} is {value}, outside {} to {}",
+                INTERVALS_S.start(),
+                INTERVALS_S.end()
+            ));
+        }
+    }
+
+    let mut menu: Vec<MenuEntry> = Vec::new();
+    for (number, entry) in (1..).zip(raw.menu) {
+        let key = menu_key(&entry.key).ok_or_else(|| {
+            format!("screen.menu entry {number}: key must be one printable character, not a space")
+        })?;
+
+        if OWN_KEYS.contains(&key) {
+            return Err(format!(
+                "screen.menu entry {number}: key {key} is the screen's own"
+            ));
+        }
+        if menu.iter().any(|earlier| earlier.key == key) {
+            return Err(format!(
+                "screen.menu entry {number}: key {key} is an earlier entry's"
+            ));
+        }
+        // ssh reads it as an argument, as it does box.ssh_host.
+        if entry
+            .ssh_host
+            .as_ref()
+            .is_some_and(|host| host.is_empty() || host.starts_with(OPTION_PREFIX))
+        {
+            return Err(format!(
+                "screen.menu entry {number}: ssh_host must not be empty or start with '-'"
+            ));
+        }
+
+        menu.push(MenuEntry {
+            key,
+            label: drop_controls(&entry.label),
+            ssh_host: entry.ssh_host,
+        });
+    }
+
+    Ok(ScreenConfig {
+        title: drop_controls(&raw.title),
+        local_every_s: raw.local_every_s,
+        net_every_s: raw.net_every_s,
+        recent_within_s: raw.recent_within_s,
+        hint: drop_controls(&raw.hint),
+        menu,
+        go_to: raw
+            .go_to
+            .into_iter()
+            .map(|go_to| GoTo {
+                service: go_to.service,
+                tab: drop_controls(&go_to.tab),
+            })
+            .collect(),
+        backlight: expand_home(&raw.backlight, home),
+    })
+}
+
+/// The one character of `text`, when it is printable and not a space.
+fn menu_key(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+
+    match (chars.next(), chars.next()) {
+        (Some(key), None) if !key.is_control() && !key.is_whitespace() => Some(key),
+        _ => None,
+    }
 }
 
 /// Whether `url` starts with `http://` or `https://`, so curl cannot read it
@@ -238,9 +427,49 @@ fn one_line(message: &str) -> String {
     message.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A config whose files are nowhere and whose screen takes the defaults.
+#[cfg(test)]
+pub(crate) fn fake_config() -> Config {
+    const NOWHERE: &str = "/nowhere";
+
+    Config {
+        seedbox: BoxConfig {
+            ssh_host: "seedbox".to_owned(),
+            collector: "bin/perch-collect".to_owned(),
+            stale_after_s: 2100,
+            deadline_s: DEFAULT_BOX_DEADLINE_S,
+        },
+        tunnel: TunnelConfig {
+            unit: "tunnel".to_owned(),
+            grace_restarts: DEFAULT_GRACE_RESTARTS,
+            forward_port: 8080,
+        },
+        downloads: DownloadsConfig {
+            url: "http://127.0.0.1:8080/api/v2/torrents/info".to_owned(),
+            key_file: PathBuf::from(NOWHERE),
+        },
+        feeds: FeedsConfig {
+            newsboat_config: PathBuf::from(NOWHERE),
+        },
+        device: DeviceConfig {
+            power_supply: PathBuf::from(NOWHERE),
+        },
+        screen: ScreenConfig {
+            title: String::new(),
+            local_every_s: DEFAULT_LOCAL_EVERY_S,
+            net_every_s: DEFAULT_NET_EVERY_S,
+            recent_within_s: DEFAULT_RECENT_WITHIN_S,
+            hint: String::new(),
+            menu: Vec::new(),
+            go_to: Vec::new(),
+            backlight: PathBuf::from(NOWHERE),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{default_path, parse};
+    use super::{GoTo, MenuEntry, default_path, parse};
     use std::path::{Path, PathBuf};
 
     const HOME: &str = "/home/someone";
@@ -403,5 +632,176 @@ power_supply = "/tmp/ps"
             default_path(None, Path::new(HOME)),
             Path::new("/home/someone/.config/perch/config.toml"),
         );
+    }
+
+    const SCREEN: &str = r#"
+[screen]
+title = "home"
+local_every_s = 20
+net_every_s = 600
+recent_within_s = 3600
+hint = "Y home · B ←/→ tabs"
+backlight = "~/backlight"
+
+[[screen.menu]]
+key = "m"
+label = "Mac"
+ssh_host = "laptop"
+
+[[screen.menu]]
+key = "c"
+label = "console"
+
+[[screen.go_to]]
+service = "screen:proxy"
+tab = "ops"
+"#;
+
+    fn with_screen(screen: &str) -> Result<super::Config, String> {
+        parse(&format!("{FULL}{screen}"), Path::new(HOME))
+    }
+
+    /// The `[screen]` section with `from` replaced by `to`, refused in one line
+    /// that names `key`.
+    fn refused(from: &str, to: &str, key: &str) {
+        let why = with_screen(&SCREEN.replace(from, to)).expect_err("invalid");
+
+        assert!(why.contains(key), "{to:?}: {why}");
+        assert!(!why.contains('\n'), "{to:?}: {why}");
+    }
+
+    #[test]
+    fn no_screen_section_takes_the_defaults() {
+        let screen = parse(FULL, Path::new(HOME)).expect("valid").screen;
+
+        assert_eq!(screen.title, "");
+        assert_eq!(screen.local_every_s, 30);
+        assert_eq!(screen.net_every_s, 300);
+        assert_eq!(screen.recent_within_s, 86400);
+        assert_eq!(screen.hint, "");
+        assert_eq!(screen.menu, []);
+        assert_eq!(screen.go_to, []);
+        assert_eq!(screen.backlight, Path::new("/sys/class/backlight"));
+    }
+
+    #[test]
+    fn an_empty_screen_section_takes_the_defaults() {
+        let screen = with_screen("[screen]\n").expect("valid").screen;
+
+        assert_eq!(screen, parse(FULL, Path::new(HOME)).expect("valid").screen);
+    }
+
+    #[test]
+    fn reads_every_screen_value() {
+        let screen = with_screen(SCREEN).expect("valid").screen;
+
+        assert_eq!(screen.title, "home");
+        assert_eq!(screen.local_every_s, 20);
+        assert_eq!(screen.net_every_s, 600);
+        assert_eq!(screen.recent_within_s, 3600);
+        assert_eq!(screen.hint, "Y home · B ←/→ tabs");
+        assert_eq!(screen.backlight, Path::new("/home/someone/backlight"));
+        assert_eq!(
+            screen.menu,
+            [
+                MenuEntry {
+                    key: 'm',
+                    label: "Mac".to_owned(),
+                    ssh_host: Some("laptop".to_owned()),
+                },
+                MenuEntry {
+                    key: 'c',
+                    label: "console".to_owned(),
+                    ssh_host: None,
+                },
+            ]
+        );
+        assert_eq!(
+            screen.go_to,
+            [GoTo {
+                service: "screen:proxy".to_owned(),
+                tab: "ops".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_interval_is_1_to_3600() {
+        for key in ["local_every_s", "net_every_s"] {
+            let line = SCREEN
+                .lines()
+                .find(|line| line.starts_with(key))
+                .expect("a line");
+
+            for value in ["1", "3600"] {
+                let text = SCREEN.replace(line, &format!("{key} = {value}"));
+                assert!(with_screen(&text).is_ok(), "{key} = {value}");
+            }
+            for value in ["0", "3601", "18446744073709551615"] {
+                refused(line, &format!("{key} = {value}"), key);
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_key_is_one_printable_character_other_than_a_space() {
+        for key in ["", "mm", " ", "\\t", "\\u0007", "\\u001b"] {
+            refused("key = \"m\"", &format!("key = \"{key}\""), "key");
+        }
+
+        let text = SCREEN.replace("key = \"m\"", "key = \"é\"");
+        assert_eq!(with_screen(&text).expect("valid").screen.menu[0].key, 'é');
+    }
+
+    #[test]
+    fn the_screens_own_keys_are_refused_in_the_menu() {
+        for key in ["r", "t", "w"] {
+            refused("key = \"m\"", &format!("key = \"{key}\""), "own");
+        }
+
+        let text = SCREEN.replace("key = \"m\"", "key = \"R\"");
+        assert_eq!(with_screen(&text).expect("valid").screen.menu[0].key, 'R');
+    }
+
+    #[test]
+    fn a_menu_key_is_taken_once() {
+        refused("key = \"c\"", "key = \"m\"", "key");
+    }
+
+    #[test]
+    fn a_menu_ssh_host_is_refused_empty_or_starting_with_a_dash() {
+        for host in ["", "-oProxyCommand=sh"] {
+            refused(
+                "ssh_host = \"laptop\"",
+                &format!("ssh_host = \"{host}\""),
+                "ssh_host",
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_screen_key_is_refused() {
+        refused("hint =", "hints =", "hints");
+        refused(
+            "label = \"Mac\"",
+            "label = \"Mac\"\ncolour = \"red\"",
+            "colour",
+        );
+        refused("tab = \"ops\"", "tab = \"ops\"\nwindow = 2", "window");
+    }
+
+    #[test]
+    fn control_characters_are_dropped_from_the_drawn_text() {
+        let text = SCREEN
+            .replace("title = \"home\"", "title = \"ho\\u001b]0;x\\u0007me\"")
+            .replace("· B", "·\\r\\n B")
+            .replace("label = \"Mac\"", "label = \"M\\u009bac\"")
+            .replace("tab = \"ops\"", "tab = \"o\\tps\"");
+        let screen = with_screen(&text).expect("valid").screen;
+
+        assert_eq!(screen.title, "ho]0;xme");
+        assert_eq!(screen.hint, "Y home · B ←/→ tabs");
+        assert_eq!(screen.menu[0].label, "Mac");
+        assert_eq!(screen.go_to[0].tab, "ops");
     }
 }

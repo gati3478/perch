@@ -1,8 +1,9 @@
 # perch
 
 A three-line glance of a seedbox ("the box"), the paths to it from this
-device, and this device, printed once with an exit code. Built for a small
-handheld Linux terminal.
+device, and this device, printed once with an exit code, or kept on a screen
+that reads again on its own (`perch --watch`). Built for a small handheld
+Linux terminal.
 
 ```
  box     8 up · tunnel ok · last miniflux DOWN -> UP 1 d ago                   checked 7 min ago
@@ -15,8 +16,10 @@ perch reaches the world only by running programs found on `PATH`: `ssh`,
 is killed at it, also while perch is still writing its standard input; a
 helper it started itself (an ssh `ProxyCommand`, say) is not. Of anything they
 print, only printable ASCII, tab and newline are kept.
-perch's one connection of its own is a knock on the tunnel's local forward,
-on 127.0.0.1. The qBittorrent key and the Miniflux token reach `curl` as a header
+perch's own connections are knocks, each within 1 s: on the tunnel's local
+forward, on 127.0.0.1, and under `--watch` on the ssh port of each menu entry
+that names an `ssh_host`, at the address `ssh -G` gives, a name looked up
+through `getent ahosts`, since a static build has no mDNS of its own. The qBittorrent key and the Miniflux token reach `curl` as a header
 on its standard input, never as an argument. Each is its file's first line,
 ended by a carriage return or a newline; one with any other control character
 in it is not sent.
@@ -50,12 +53,14 @@ plex             UP   http:200
 | `--- section:<name> status:ok ---`   | A section; its body follows verbatim. `status:fail:<code>` when it could not be filled            |
 | `watcher`                            | `age_s=<seconds>` since the box's watcher last checked. Fails: `missing`, `nostatus`, `notime`     |
 | `svc`                                | One line a service: `name STATE detail…`, `STATE` is `UP` or `DOWN`; any other line makes the reply unreadable |
-| `evt`                                | Recent transitions: `<age in seconds>` TAB the line; `?` when its time could not be read. Fails: `nolog`; the reply stays readable, with no "last" part |
+| `evt`                                | The box's last event lines, oldest first: `<age in seconds>` TAB the line; `?` when its time could not be read. Fails: `nolog`; the reply stays readable, with no "last" part |
 | `--- end ---`                        | The last line. Without it the reply was cut short                                                |
 
 Ages are counted on the box and sent as whole seconds. An event line still
 carries the box's own timestamp as text; perch drops it and compares no
-clock times.
+clock times. Of the `evt` lines, perch keeps the transitions, those that hold
+`UP -> DOWN` or `DOWN -> UP` and a readable age; the box line's "last" part is
+the newest of them, whatever its age.
 
 ## Config
 
@@ -83,18 +88,37 @@ newsboat_config = "~/.config/newsboat/config"   # its miniflux-url (http:// or h
 
 [device]
 power_supply = "/sys/class/power_supply"   # optional, this is the default
+
+[screen]                         # optional, every key in it too; the one-shot checks it and draws none of it
+title = "home"                   # the window's title; default empty
+local_every_s = 30               # default 30, 1 to 3600: how often this device is read
+net_every_s = 300                # default 300, 1 to 3600: how often the network is read
+recent_within_s = 86400          # default 86400: a transition older than this is not drawn
+hint = "←/→ tabs · ↑/↓ windows"  # the bottom line; default empty
+backlight = "/sys/class/backlight"   # default: its first */bl_power says whether the panel is lit
+
+[[screen.menu]]                  # a place to go, by a key the terminal handles; none by default
+key = "l"                        # one printable character, not a space, not r, t or w; each key once
+label = "laptop"
+ssh_host = "laptop"              # optional: an alias in ~/.ssh/config, dim while its port gives no answer
+
+[[screen.go_to]]                 # a down service a program here manages; the first listed wins
+service = "radarr"
+tab = "ops"                      # the tab that manages it
 ```
 
-`ssh_host`, `collector` and `unit` reach a program as arguments, so none may
-be empty or start with `-`; `url` must start with `http://` or `https://`.
+`ssh_host`, `collector`, `unit` and a menu entry's `ssh_host` reach a program
+as arguments, so none may be empty or start with `-`; `url` must start with
+`http://` or `https://`. Control characters are dropped from `title`, `hint`,
+`label` and `tab`, which reach the terminal; every other character is kept.
 
 ## Exit codes
 
-The first row that holds decides the code.
+The one-shot's; `--watch` exits 0 once up. The first row that holds decides the code.
 
 | Code | When                                                                                                         |
 | ---- | ------------------------------------------------------------------------------------------------------------ |
-| 2    | perch could not start: no config, an unreadable or invalid one, no `HOME`, an unknown argument               |
+| 2    | perch could not start: no config, an unreadable or invalid one, no `HOME`, an unknown argument, or for `--watch` no terminal |
 | 2    | The box cannot tell: unreachable, no answer in time, ssh not installed, the collector missing or failed, an unknown schema, a reply cut short, no watcher section or an unreadable one, a watcher that is missing (`missing`), has written nothing (`nostatus`), has no time in its file (`notime`), whose time is ahead of the box's clock, or that is stale, no services listed, an unreadable service line |
 | 1    | A service on the box is down                                                                                 |
 | 3    | A path from here is known down: the tunnel unit is down, retrying or starting, or a request to qBittorrent or Miniflux got no answer |
@@ -103,20 +127,72 @@ The first row that holds decides the code.
 
 The device line never changes the code.
 
+## The screen: `perch --watch`
+
+```
+ box     14 up · tunnel ok                                             checked 6 min ago
+ down    0 active · 0 arrived today                                     feeds 790 unread
+ device  86 % discharging · 4.2 W · wifi down · tailnet up
+         wifi down                                                         [w] reconnect
+         radarr is down on the box                                      [Enter] go to it
+
+ recent  2 h ago    radarr UP -> DOWN
+
+  [l] laptop   [c] console
+
+ ←/→ tabs · ↑/↓ windows                                                        r refresh
+```
+
+The same three lines, kept up and read again: this device every
+`local_every_s`, the network every `net_every_s`, both every `local_every_s`
+while either line shows a fault, nothing while the panel is off (the first
+`*/bl_power` under `backlight` is not `0`; one that cannot be read is lit).
+When the panel comes on, this device is read at once, the network too if its
+last read is older than `net_every_s` or a fault shows. Until a value is
+first read it is drawn as `…`; a value older than twice its interval is drawn
+with its age (`· 12 min old`).
+
+Under the three lines, each drawn only when it applies:
+
+- a line for each fault perch can act on, with its key: the tunnel down or
+  retrying (`t`), Wi-Fi down (`w`), and the first `[[screen.go_to]]` service
+  among those down on the box (`Enter`, which the terminal handles);
+- `recent`: the box's transitions younger than `recent_within_s`, newest
+  first; while any is drawn, the box line has no "last" part;
+- the menu, from `[[screen.menu]]`, an entry dim while its host's port gives
+  no answer;
+- the hint, and on its right what perch is doing, else `r refresh`.
+
+| Key    | Does                                                                                     |
+| ------ | ---------------------------------------------------------------------------------------- |
+| `r`    | Reads both again; "refreshing…" until both are back                                      |
+| `t`    | While the tunnel's fault line is drawn: `systemctl --user reset-failed` and `restart` the unit, then waits up to 5 s for its forward |
+| `w`    | While Wi-Fi's fault line is drawn: `nmcli radio wifi on`, then `nmcli device connect` on the first Wi-Fi device, 20 s at most |
+| Ctrl+C | Ends perch                                                                               |
+
+Keys are lower case. A key pressed while `t` or `w` runs is dropped, and the
+hint line names what runs; Ctrl+C still ends perch. Any other key does
+nothing. The menu's keys are the terminal's to handle: perch only draws them.
+
+The terminal gets the config's `title` (`OSC 2`), and while a `go_to`
+service is down, kitty's window variable `fault` set to its tab, in base64
+(`OSC 1337 SetUserVar`); the variable is unset when none is down and when
+perch ends.
+
+`--watch` needs a terminal on stdin and stdout; without one, or with a bad
+config, it prints one line and exits 2. Once up it never ends because a
+source failed: it ends with 0 on Ctrl+C, TERM, HUP or INT, or when its
+terminal closes, leaving the alternate screen and raw mode as it found them.
+A program it was running when it ended is left to its own end.
+
 ## Output
 
-Width is `$COLUMNS` (at most 500), else the terminal's, else 97; every line
+The one-shot's width is `$COLUMNS` (at most 500), else the terminal's, else 97; every line
 is cut to it with `…`. A right-hand part (`checked …`, `feeds …`) is drawn only
 while the line's label and every fault left of it still fit beside it;
 otherwise it is dropped whole and the left part is cut alone. Colour only on a
-terminal, with `NO_COLOR` unset or empty.
-
-## perch-smoke
-
-A toolchain check shipped beside `perch`: it draws one ratatui frame through
-crossterm (on a terminal), watches a directory with notify, parses JSON and
-runs `uname -m`, then prints one line, e.g.
-`smoke ok: ratatui 97x21 · notify create · json ok · uname aarch64`.
+terminal, with `NO_COLOR` unset or empty: labels dim, faults bright red, a
+battery at 15 % or under while discharging among them.
 
 ## Build
 
@@ -125,8 +201,7 @@ cargo build --release
 cargo nextest run
 ```
 
-Releases are built by CI for `aarch64-unknown-linux-musl` (static) and carry
-both binaries.
+Releases are built by CI for `aarch64-unknown-linux-musl` (static).
 
 ## License
 

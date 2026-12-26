@@ -50,6 +50,8 @@ pub struct Sandbox {
     pub ctl: PathBuf,
     pub log: PathBuf,
     pub power_supply: PathBuf,
+    /// A backlight directory whose panel is lit until `panel` says otherwise.
+    pub backlight: PathBuf,
     /// Stands in for the tunnel's local forward for the whole run; none once
     /// closed, which leaves its port with nothing on it.
     forward: Option<TcpListener>,
@@ -92,6 +94,7 @@ impl Sandbox {
             ctl: root.join("ctl"),
             log: root.join("log"),
             power_supply: root.join("ps"),
+            backlight: root.join("backlight"),
             _dir: dir,
         };
 
@@ -143,6 +146,7 @@ impl Sandbox {
         write(&battery.join("status"), "Charging\n");
         write(&battery.join("power_now"), "6539400\n");
         write(&sandbox.power_supply.join("axp22x-ac/online"), "1\n");
+        sandbox.panel(true);
 
         sandbox
     }
@@ -183,6 +187,26 @@ impl Sandbox {
                 self.forward_port,
                 self.power_supply.display(),
             ),
+        );
+    }
+
+    /// The config's `[screen]` section: `section`'s keys, the backlight's.
+    pub fn screen(&self, section: &str) {
+        let config = fs::read_to_string(self.config_path()).expect("read");
+        write(
+            &self.config_path(),
+            &format!(
+                "{config}\n[screen]\nbacklight = \"{}\"\n{section}",
+                self.backlight.display()
+            ),
+        );
+    }
+
+    /// The panel lit or off, as the kernel writes `bl_power`.
+    pub fn panel(&self, lit: bool) {
+        write(
+            &self.backlight.join("panel/bl_power"),
+            if lit { "0\n" } else { "4\n" },
         );
     }
 

@@ -203,6 +203,19 @@ fn an_event_time_ahead_of_the_box_clock_changes_no_verdict() {
 }
 
 #[test]
+fn last_is_the_newest_transition_not_the_newest_event() {
+    let sandbox = Sandbox::well();
+    sandbox.frame(&fixture("well").replace(
+        "--- end ---\n",
+        "300\t2026-12-25 17:35:01  watcher restarted\n?\t2026-12-25 17:39:01  plex             UP -> DOWN\n--- end ---\n",
+    ));
+    let run = sandbox.run();
+
+    assert_eq!(box_line(&run), BOX_WELL);
+    assert_eq!(run.code, WELL);
+}
+
+#[test]
 fn an_inactive_tunnel_is_down() {
     let sandbox = Sandbox::well();
     sandbox.ctl("unit.state", "inactive");
@@ -702,7 +715,7 @@ fn version_is_the_package_version() {
     command.arg("--version");
     let run = sandbox.run_with(command);
 
-    assert_eq!((run.code, run.stdout.as_str()), (0, "perch 0.1.1\n"));
+    assert_eq!((run.code, run.stdout.as_str()), (0, "perch 0.2.0\n"));
 }
 
 #[test]
@@ -812,6 +825,44 @@ fn a_miniflux_url_that_is_not_http_is_a_question_mark() {
         assert!(!sandbox.log("curl").contains(url), "{url} reached curl");
         assert_eq!(run.code, CANNOT_TELL, "{url}");
     }
+}
+
+const SCREEN: &str = "\n[screen]\ntitle = \"home\"\nhint = \"Y home · B ←/→ tabs\"\n\n\
+                      [[screen.menu]]\nkey = \"m\"\nlabel = \"Mac\"\nssh_host = \"laptop\"\n\n\
+                      [[screen.go_to]]\nservice = \"screen:proxy\"\ntab = \"ops\"\n";
+
+#[test]
+fn the_one_shot_draws_nothing_of_the_screen_section_and_reaches_no_menu_host() {
+    let sandbox = Sandbox::well();
+    let config = std::fs::read_to_string(sandbox.config_path()).expect("read");
+    std::fs::write(sandbox.config_path(), format!("{config}{SCREEN}")).expect("write");
+    let run = sandbox.run();
+
+    assert_eq!(run.lines(), [BOX_WELL, DOWN_WELL, DEVICE_WELL]);
+    assert_eq!(run.code, WELL, "{}", run.stderr);
+    assert_eq!(
+        sandbox.log("ssh"),
+        "-n -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no seedbox bin/perch-collect\n",
+    );
+}
+
+#[test]
+fn an_invalid_screen_section_is_one_line_and_exit_2() {
+    let sandbox = Sandbox::well();
+    let config = std::fs::read_to_string(sandbox.config_path()).expect("read");
+    let screen = SCREEN.replace("key = \"m\"", "key = \"mac\"");
+    std::fs::write(sandbox.config_path(), format!("{config}{screen}")).expect("write");
+    let run = sandbox.run();
+
+    assert_eq!(run.code, CANNOT_TELL);
+    assert_eq!(run.stdout, "");
+    assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+    assert!(
+        run.stderr.starts_with("perch: invalid config ") && run.stderr.contains("screen.menu"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(sandbox.all_logs(), "", "nothing ran");
 }
 
 #[test]
