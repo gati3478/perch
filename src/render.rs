@@ -7,6 +7,7 @@ use crate::source::feeds::FeedsState;
 use crate::source::seedbox::{BoxState, Report, Transition};
 use crate::source::tunnel::TunnelState;
 use std::num::IntErrorKind;
+use unicode_width::UnicodeWidthStr;
 
 /// The device's own terminal width, for output that has none.
 const DEFAULT_WIDTH: usize = 97;
@@ -189,6 +190,9 @@ pub enum Style {
     Detail,
     /// A key's letter, aqua.
     Key,
+    /// Painted plain: a stale value's age, the last part of its line a cut
+    /// reaches, so an old value is never drawn without it.
+    Old,
 }
 
 #[derive(Debug, Clone)]
@@ -207,9 +211,9 @@ impl Line {
         self.0.iter().map(|span| (span.style, span.text.as_str()))
     }
 
-    /// In characters.
+    /// In terminal columns.
     pub fn width(&self) -> usize {
-        self.0.iter().map(|span| span.text.chars().count()).sum()
+        self.0.iter().map(|span| span.text.width()).sum()
     }
 
     fn push(mut self, style: Style, text: impl Into<String>) -> Self {
@@ -242,7 +246,7 @@ impl Line {
     }
 
     /// The width up to the end of its last span that is not plain: the
-    /// label and every fault, which a cut must not reach.
+    /// label, every fault and every age, which a cut must not reach.
     fn kept_width(&self) -> usize {
         let kept = self
             .0
@@ -250,18 +254,16 @@ impl Line {
             .rposition(|span| span.style != Style::Plain)
             .map_or(0, |last| last + 1);
 
-        self.0[..kept]
-            .iter()
-            .map(|span| span.text.chars().count())
-            .sum()
+        self.0[..kept].iter().map(|span| span.text.width()).sum()
     }
 
     /// Whether it can be fitted to `room` without cutting what it keeps.
     fn fits_in(&self, room: usize) -> bool {
-        self.width() <= room || self.kept_width() + ELLIPSIS.chars().count() <= room
+        self.width() <= room || self.kept_width() + ELLIPSIS.width() <= room
     }
 
-    /// Cut to `width` characters, with … at the cut.
+    /// Cut to `width` columns, with … at the cut. Ages are cut last: while
+    /// they fit beside the …, only the rest is cut.
     fn fit(self, width: usize) -> Self {
         if self.width() <= width {
             return self;
@@ -270,15 +272,34 @@ impl Line {
             return Line::default();
         }
 
-        let mut room = width - ELLIPSIS.chars().count();
+        let ages: usize = self
+            .0
+            .iter()
+            .filter(|span| span.style == Style::Old)
+            .map(|span| span.text.width())
+            .sum();
+        let keep_ages = ages + ELLIPSIS.width() <= width;
+        let mut room = width - ELLIPSIS.width() - if keep_ages { ages } else { 0 };
         let mut fitted = Line::default();
+        let mut cut = false;
         for span in self.0 {
-            let text: String = span.text.chars().take(room).collect();
-            room -= text.chars().count();
+            if keep_ages && span.style == Style::Old {
+                fitted = fitted.push(span.style, span.text);
+                continue;
+            }
+            if cut {
+                continue;
+            }
+            let text = take_width(&span.text, room);
+            room -= text.width();
+            cut = text.len() < span.text.len();
             fitted = fitted.push(span.style, text);
+            if cut {
+                fitted = fitted.plain(ELLIPSIS);
+            }
         }
 
-        fitted.plain(ELLIPSIS)
+        fitted
     }
 
     fn paint(&self, colour: bool) -> String {
@@ -294,6 +315,18 @@ impl Line {
     }
 }
 
+/// The longest start of `text` at most `room` columns wide.
+fn take_width(text: &str, room: usize) -> &str {
+    let end = text
+        .char_indices()
+        .map(|(index, c)| index + c.len_utf8())
+        .take_while(|end| text[..*end].width() <= room)
+        .last()
+        .unwrap_or(0);
+
+    &text[..end]
+}
+
 /// One space, the label left-aligned in seven, one space.
 fn label(name: &str) -> Line {
     Line::default()
@@ -304,8 +337,8 @@ fn label(name: &str) -> Line {
 
 /// `left` with `right` right-aligned before a one-column margin. The left
 /// says what is wrong, so it wins: the right part stays only while the left's
-/// label and faults fit beside it, and only the rest of the left is cut for
-/// it. Otherwise the right part is dropped whole and the left is cut alone.
+/// label, faults and ages fit beside it, and only the rest of the left is cut
+/// for it. Otherwise the right part is dropped whole and the left is cut alone.
 fn row(left: Line, right: Option<Line>, width: usize) -> Line {
     let beside = right.and_then(|right| {
         let room = width.checked_sub(RIGHT_MARGIN + right.width() + RIGHT_GAP)?;
@@ -347,7 +380,9 @@ fn cannot_tell(why: &str) -> Line {
 /// ` · 12 min old` when `seconds` is some.
 fn old(seconds: Option<u64>) -> Line {
     match seconds {
-        Some(seconds) => Line::default().plain(format!("{SEPARATOR}{} old", age(seconds))),
+        Some(seconds) => {
+            Line::default().push(Style::Old, format!("{SEPARATOR}{} old", age(seconds)))
+        }
         None => Line::default(),
     }
 }
@@ -481,13 +516,18 @@ fn age(seconds: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{age, render, width};
+    use super::{Line, Place, age, hint_row, menu_row, render, width};
     use crate::glance::Glance;
     use crate::source::device::{BatteryState, DeviceState, TailnetState, WifiState};
     use crate::source::downloads::DownloadsState;
     use crate::source::feeds::FeedsState;
     use crate::source::seedbox::{BoxState, Report, Transition};
     use crate::source::tunnel::TunnelState;
+    use unicode_width::UnicodeWidthStr;
+
+    fn text(line: &Line) -> String {
+        line.spans().map(|(_, text)| text).collect()
+    }
 
     fn well() -> Glance {
         Glance {
@@ -832,5 +872,46 @@ mod tests {
             render(&glance, 97, false)[0],
             " box     8 up · tunnel ok                                                      checked 7 min ago "
         );
+    }
+
+    #[test]
+    fn a_right_part_is_placed_by_display_width() {
+        for hint in ["日本語 home", "cafe\u{301} home", "🙂 home"] {
+            let line = text(&hint_row(hint, "r refresh", 97));
+
+            assert_eq!(line.width(), 97, "{line:?}");
+            assert!(line.ends_with(" r refresh "), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_counts_display_width() {
+        let wide = [
+            Place {
+                key: 'm',
+                label: "日本語のラベル",
+                dim: false,
+            },
+            Place {
+                key: 'c',
+                label: "コンソール",
+                dim: false,
+            },
+        ];
+        let line = text(&menu_row(&wide, 20));
+        assert!(line.width() <= 20, "{line:?}");
+        assert!(line.ends_with('…'), "{line:?}");
+
+        let narrow = [Place {
+            key: 'm',
+            label: "cafe\u{301} cafe\u{301} cafe\u{301} cafe\u{301}",
+            dim: false,
+        }];
+        let line = text(&menu_row(&narrow, 20));
+        assert_eq!(line.width(), 20, "{line:?}");
+
+        let line = text(&hint_row("日本語日本語日本語日本語", "r refresh", 30));
+        assert_eq!(line.width(), 30, "{line:?}");
+        assert!(line.ends_with(" r refresh "), "{line:?}");
     }
 }

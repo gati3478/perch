@@ -5,6 +5,7 @@ use crate::runner::{Outcome, Runner};
 use crate::text::sanitize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const BATTERY_SUFFIX: &str = "-battery";
@@ -15,9 +16,24 @@ const POWER_NOW: &str = "power_now";
 const MICROWATTS_PER_DECIWATT: u64 = 100_000;
 const HALF_A_DECIWATT: u64 = 50_000;
 const ACTIVE_WIFI: &str = "yes:";
+/// The access points nmcli knows, without a scan of its own.
+const WIFI_LIST: [&str; 8] = [
+    "-t",
+    "-f",
+    "ACTIVE,SIGNAL",
+    "dev",
+    "wifi",
+    "list",
+    "--rescan",
+    "no",
+];
 const TAILNET_RUNNING: &str = "Running";
 /// How long a reconnect may take, the radio and the device list included.
 const RECONNECT_DEADLINE: Duration = Duration::from_secs(20);
+/// How often a radio just turned on is looked at for NetworkManager's join.
+const JOIN_PAUSE: Duration = Duration::from_millis(500);
+/// What `nmcli -t radio wifi` prints for a radio that is off.
+const RADIO_OFF: &str = "disabled";
 const WIFI_TYPE: &str = "wifi";
 /// What nmcli would read as the start of an option.
 const OPTION_PREFIX: char = '-';
@@ -138,35 +154,41 @@ pub fn read(runner: &dyn Runner, battery: &dyn Battery) -> DeviceState {
 }
 
 fn wifi(runner: &dyn Runner) -> WifiState {
-    let args = [
-        "-t",
-        "-f",
-        "ACTIVE,SIGNAL",
-        "dev",
-        "wifi",
-        "list",
-        "--rescan",
-        "no",
-    ];
     let Outcome::Exited {
         code: SUCCESS,
         stdout,
-    } = runner.run("nmcli", &args, None, LOCAL_DEADLINE)
+    } = runner.run("nmcli", &WIFI_LIST, None, LOCAL_DEADLINE)
     else {
         return WifiState::Unknown;
     };
 
+    signal(&stdout).map_or(WifiState::Down, WifiState::Signal)
+}
+
+/// The active access point's signal in what the Wi-Fi list printed.
+fn signal(stdout: &str) -> Option<u64> {
     stdout
         .lines()
         .find_map(|line| line.strip_prefix(ACTIVE_WIFI)?.parse::<u64>().ok())
-        .map_or(WifiState::Down, WifiState::Signal)
 }
 
-/// Turns the radio on and connects the first Wi-Fi device, as nmcli lists
-/// them. What became of it is for the next read to say.
+/// Turns an off radio on and waits for NetworkManager's own join, or
+/// connects the first Wi-Fi device, as nmcli lists them. What became of it
+/// is for the next read to say.
 pub fn reconnect_wifi(runner: &dyn Runner) {
-    let until = Instant::now() + RECONNECT_DEADLINE;
-    runner.run("nmcli", &["radio", "wifi", "on"], None, LOCAL_DEADLINE);
+    reconnect(runner, RECONNECT_DEADLINE, JOIN_PAUSE);
+}
+
+fn reconnect(runner: &dyn Runner, deadline: Duration, pause: Duration) {
+    let until = Instant::now() + deadline;
+
+    // A connect asked for before the radio's first scan fails, and
+    // NetworkManager joins by itself once it has scanned.
+    if radio_off(runner) {
+        runner.run("nmcli", &["radio", "wifi", "on"], None, LOCAL_DEADLINE);
+        wait_for_join(runner, until, pause);
+        return;
+    }
 
     let Outcome::Exited {
         code: SUCCESS,
@@ -195,6 +217,34 @@ pub fn reconnect_wifi(runner: &dyn Runner) {
     }
 }
 
+fn radio_off(runner: &dyn Runner) -> bool {
+    matches!(
+        runner.run("nmcli", &["-t", "radio", "wifi"], None, LOCAL_DEADLINE),
+        Outcome::Exited { code: SUCCESS, stdout } if stdout.trim() == RADIO_OFF
+    )
+}
+
+/// Until an access point is active, as the Wi-Fi read would see it, or
+/// `until` passes.
+fn wait_for_join(runner: &dyn Runner, until: Instant, pause: Duration) {
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        if let Outcome::Exited {
+            code: SUCCESS,
+            stdout,
+        } = runner.run("nmcli", &WIFI_LIST, None, left.min(LOCAL_DEADLINE))
+            && signal(&stdout).is_some()
+        {
+            return;
+        }
+
+        thread::sleep(pause.min(until.saturating_duration_since(Instant::now())));
+    }
+}
+
 fn tailnet(runner: &dyn Runner) -> TailnetState {
     let args = ["status", "--json", "--self", "--peers=false"];
     let Outcome::Exited { stdout, .. } = runner.run("tailscale", &args, None, LOCAL_DEADLINE)
@@ -214,15 +264,23 @@ fn tailnet(runner: &dyn Runner) -> TailnetState {
 
 #[cfg(test)]
 mod tests {
-    use super::reconnect_wifi;
+    use super::{reconnect, reconnect_wifi};
     use crate::runner::{Outcome, Runner};
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    /// Answers `nmcli -t -f DEVICE,TYPE device` with `devices`, everything
-    /// else with success, and keeps each call's arguments and deadline.
+    const WIFI_LIST: &str = "-t -f ACTIVE,SIGNAL dev wifi list --rescan no";
+    const DEADLINE: Duration = Duration::from_millis(60);
+    const PAUSE: Duration = Duration::from_millis(5);
+
+    /// Answers `nmcli -t radio wifi` with `radio`, `nmcli -t -f DEVICE,TYPE
+    /// device` with `devices`, the Wi-Fi list with an active access point
+    /// from its `joins_at`th time on, everything else with success, and
+    /// keeps each call's arguments and deadline.
     struct Nmcli {
+        radio: &'static str,
         devices: Outcome,
+        joins_at: usize,
         calls: Mutex<Vec<(String, Duration)>>,
     }
 
@@ -236,30 +294,42 @@ mod tests {
         ) -> Outcome {
             assert_eq!(program, "nmcli");
             let args = args.join(" ");
-            self.calls
-                .lock()
-                .expect("lock")
-                .push((args.clone(), deadline));
+            let mut calls = self.calls.lock().expect("lock");
+            calls.push((args.clone(), deadline));
+            let listed = calls.iter().filter(|(args, _)| args == WIFI_LIST).count();
 
-            if args == "-t -f DEVICE,TYPE device" {
-                self.devices.clone()
-            } else {
-                Outcome::Exited {
-                    code: 0,
-                    stdout: String::new(),
-                }
+            let stdout = match args.as_str() {
+                "-t -f DEVICE,TYPE device" => return self.devices.clone(),
+                "-t radio wifi" => self.radio,
+                WIFI_LIST if listed >= self.joins_at => "no:31\nyes:60\n",
+                WIFI_LIST => "no:31\n",
+                _ => "",
+            };
+            Outcome::Exited {
+                code: 0,
+                stdout: stdout.to_owned(),
             }
         }
     }
 
-    fn reconnect_as(devices: Outcome) -> Vec<(String, Duration)> {
-        let nmcli = Nmcli {
+    fn nmcli(radio: &'static str, devices: Outcome, joins_at: usize) -> Nmcli {
+        Nmcli {
+            radio,
             devices,
+            joins_at,
             calls: Mutex::new(Vec::new()),
-        };
+        }
+    }
+
+    fn reconnect_as(devices: Outcome) -> Vec<(String, Duration)> {
+        let nmcli = nmcli("enabled\n", devices, 1);
         reconnect_wifi(&nmcli);
 
         nmcli.calls.into_inner().expect("lock")
+    }
+
+    fn args(calls: &[(String, Duration)]) -> Vec<&str> {
+        calls.iter().map(|(args, _)| args.as_str()).collect()
     }
 
     fn listed(stdout: &str) -> Outcome {
@@ -270,19 +340,66 @@ mod tests {
     }
 
     #[test]
-    fn turns_the_radio_on_and_connects_the_first_wifi_device() {
+    fn a_radio_already_on_connects_the_first_wifi_device() {
         let calls = reconnect_as(listed(
             "eth0:ethernet\np2p-dev-wlan0:wifi-p2p\nwlan0:wifi\nwlan1:wifi\nlo:loopback\n",
         ));
-        let args: Vec<&str> = calls.iter().map(|(args, _)| args.as_str()).collect();
 
         assert_eq!(
-            args,
+            args(&calls),
             [
-                "radio wifi on",
+                "-t radio wifi",
                 "-t -f DEVICE,TYPE device",
                 "device connect wlan0"
             ]
+        );
+    }
+
+    #[test]
+    fn a_radio_that_was_off_is_turned_on_and_its_own_join_waited_for() {
+        let nmcli = nmcli("disabled\n", listed("wlan0:wifi\n"), 3);
+        let started = Instant::now();
+        reconnect(&nmcli, DEADLINE, PAUSE);
+        let calls = nmcli.calls.into_inner().expect("lock");
+
+        assert_eq!(
+            args(&calls),
+            [
+                "-t radio wifi",
+                "radio wifi on",
+                WIFI_LIST,
+                WIFI_LIST,
+                WIFI_LIST
+            ]
+        );
+        assert!(started.elapsed() < DEADLINE, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_join_that_never_comes_is_waited_for_no_longer_than_the_deadline() {
+        let nmcli = nmcli("disabled\n", listed("wlan0:wifi\n"), usize::MAX);
+        let started = Instant::now();
+        reconnect(&nmcli, DEADLINE, PAUSE);
+        let elapsed = started.elapsed();
+        let calls = nmcli.calls.into_inner().expect("lock");
+        let polls: Vec<Duration> = calls
+            .iter()
+            .filter(|(args, _)| args == WIFI_LIST)
+            .map(|(_, deadline)| *deadline)
+            .collect();
+
+        assert!(elapsed >= DEADLINE - PAUSE, "{elapsed:?}");
+        assert!(elapsed < DEADLINE * 3, "{elapsed:?}");
+        assert!(polls.len() > 1, "{calls:?}");
+        assert!(
+            polls.iter().all(|deadline| *deadline <= DEADLINE),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|(args, _)| !args.starts_with("device connect")),
+            "{calls:?}"
         );
     }
 

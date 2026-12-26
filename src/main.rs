@@ -25,7 +25,7 @@ struct Args {
     config: Option<PathBuf>,
 
     /// Stay up as a screen that reads again on its own; ends on Ctrl+C or a
-    /// signal, with 0
+    /// signal, with 0, and on a panic with 101
     #[arg(long)]
     watch: bool,
 }

@@ -10,21 +10,38 @@ use crate::glance;
 use crate::runner::SystemRunner;
 use crate::source::device::SysfsBattery;
 use crate::source::panel::{Panel, SysfsPanel};
+use crossterm::cursor::Show;
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::execute;
 use ratatui::DefaultTerminal;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 use std::io::{self, ErrorKind, Read, Write};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{panic, process, thread};
 
 /// How often the panel is read, and the reads looked at for being due.
 const TICK: Duration = Duration::from_secs(1);
+/// The exit code of a panic, Rust's own: the caller starts perch again.
+const PANICKED: i32 = 101;
 /// Bytes read from the terminal at once: a key, or a sequence a key sends.
 const KEY_BUFFER: usize = 64;
 const ESCAPE: u8 = 0x1b;
+/// What follows ESC in a control sequence and in an SS3 one.
+const CSI: u8 = b'[';
+const SS3: u8 = b'O';
+/// A control sequence's parameter and intermediate bytes, then its final
+/// byte (ECMA-48 § 5.4).
+const CSI_MIDDLE: RangeInclusive<u8> = 0x20..=0x3f;
+const CSI_FINAL: RangeInclusive<u8> = 0x40..=0x7e;
+/// What follows `ESC [` at the start of a paste, and a paste's end, as a
+/// terminal in bracketed paste mode sends them.
+const PASTE_START: &[u8] = b"200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
 /// Ctrl+C, which raw mode hands over as a byte instead of a signal.
 const CTRL_C: u8 = 0x03;
 const OSC: &str = "\u{1b}]";
@@ -53,6 +70,8 @@ pub fn run(config: Config, home: PathBuf) -> io::Result<()> {
             return Err(error);
         }
     };
+    exit_on_panic();
+    let _ = execute!(io::stdout(), EnableBracketedPaste);
 
     let (sender, receiver) = mpsc::channel();
     let panel: Arc<dyn Panel> = Arc::new(SysfsPanel::new(config.screen.backlight.clone()));
@@ -79,15 +98,38 @@ pub fn run(config: Config, home: PathBuf) -> io::Result<()> {
         effects = state.update(message, Instant::now());
     }
 
-    // The terminal may be gone: nothing here is worth reporting then.
-    let _ = shell.write(&fault_sequence(None));
-    let _ = shell.terminal.show_cursor();
+    restore();
     // Not dropped: a terminal whose cursor could not be shown says so on
     // stderr as it drops, and printing to a closed terminal panics.
     std::mem::forget(shell.terminal);
-    let _ = ratatui::try_restore();
 
     Ok(())
+}
+
+/// Leaves the terminal as perch found it: the fault variable unset,
+/// bracketed paste off, the cursor shown, raw mode off and the alternate
+/// screen left. The terminal may be gone: nothing here is worth reporting
+/// then.
+fn restore() {
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(fault_sequence(None).as_bytes());
+    let _ = execute!(stdout, DisableBracketedPaste, Show);
+    let _ = ratatui::try_restore();
+}
+
+/// Ends perch with the terminal restored on a panic on any thread: a thread
+/// that died would leave the screen up without the reads or keys it served.
+fn exit_on_panic() {
+    // ratatui's, under the screen: it restores too, then prints the panic.
+    let report = panic::take_hook();
+
+    panic::set_hook(Box::new(move |info| {
+        // Held to the exit, so no other thread draws over what is restored.
+        let _stdout = io::stdout().lock();
+        restore();
+        report(info);
+        process::exit(PANICKED);
+    }));
 }
 
 struct Shell {
@@ -204,11 +246,12 @@ fn spawn_keys(sender: Sender<Message>) {
 /// whose reader retries a hung-up terminal without end.
 fn read_keys(mut input: impl Read, sender: &Sender<Message>) {
     let mut buffer = [0; KEY_BUFFER];
+    let mut decoder = Decoder::default();
 
     loop {
         let keys = match input.read(&mut buffer) {
             Ok(0) => break,
-            Ok(count) => keys(&buffer[..count]),
+            Ok(count) => decoder.keys(&buffer[..count]),
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
@@ -222,23 +265,116 @@ fn read_keys(mut input: impl Read, sender: &Sender<Message>) {
     let _ = sender.send(Message::Signal);
 }
 
-/// The keys in what one read gave. A sequence a key sends, e.g. an arrow's
-/// `ESC [ A` or Alt+r's `ESC r`, is one unknown key whatever letters are in it.
-fn keys(bytes: &[u8]) -> Vec<Key> {
-    if bytes.contains(&ESCAPE) {
-        return vec![Key::Other];
-    }
+/// The keys in the terminal's bytes, read by read: a sequence or a paste may
+/// run on into the next read.
+#[derive(Debug, Default)]
+struct Decoder {
+    state: Decoding,
+}
 
-    bytes
-        .iter()
-        .map(|byte| match *byte {
-            b'r' => Key::Refresh,
-            b't' => Key::Tunnel,
-            b'w' => Key::Wifi,
-            CTRL_C => Key::Quit,
-            _ => Key::Other,
-        })
-        .collect()
+#[derive(Debug, Default)]
+enum Decoding {
+    #[default]
+    Ground,
+    /// After ESC; `ended` once that ESC was a read's last byte.
+    Escape {
+        ended: bool,
+    },
+    /// In a control sequence; how much of a paste's start it has matched,
+    /// while it matches.
+    Csi(Option<usize>),
+    Ss3,
+    /// In a paste; how much of its end has arrived.
+    Paste(usize),
+}
+
+impl Decoder {
+    /// A sequence a key sends, e.g. an arrow's `ESC [ A` or Alt+r's `ESC r`,
+    /// is one unknown key whatever letters are in it, and a paste is no keys
+    /// but a Ctrl+C in it.
+    fn keys(&mut self, bytes: &[u8]) -> Vec<Key> {
+        let mut keys = Vec::new();
+
+        for &byte in bytes {
+            self.state = match std::mem::take(&mut self.state) {
+                Decoding::Ground => ground(byte, &mut keys),
+                Decoding::Escape { ended } => match byte {
+                    CSI => Decoding::Csi(Some(0)),
+                    SS3 => Decoding::Ss3,
+                    // The Escape key alone, then another key.
+                    _ if ended => ground(byte, &mut keys),
+                    _ => {
+                        keys.push(Key::Other);
+                        Decoding::Ground
+                    }
+                },
+                Decoding::Csi(matched) => {
+                    let matched = matched
+                        .filter(|matched| PASTE_START.get(*matched) == Some(&byte))
+                        .map(|matched| matched + 1);
+                    if CSI_MIDDLE.contains(&byte) {
+                        Decoding::Csi(matched)
+                    } else if matched == Some(PASTE_START.len()) {
+                        Decoding::Paste(0)
+                    } else {
+                        keys.push(Key::Other);
+                        if CSI_FINAL.contains(&byte) {
+                            Decoding::Ground
+                        } else {
+                            ground(byte, &mut keys)
+                        }
+                    }
+                }
+                Decoding::Ss3 => {
+                    keys.push(Key::Other);
+                    if CSI_FINAL.contains(&byte) {
+                        Decoding::Ground
+                    } else {
+                        ground(byte, &mut keys)
+                    }
+                }
+                // Ctrl+C still ends perch: a paste whose end never came
+                // would otherwise leave no key that does.
+                Decoding::Paste(_) if byte == CTRL_C => ground(byte, &mut keys),
+                Decoding::Paste(matched) => {
+                    let matched = if PASTE_END[matched] == byte {
+                        matched + 1
+                    } else {
+                        usize::from(byte == ESCAPE)
+                    };
+                    if matched == PASTE_END.len() {
+                        Decoding::Ground
+                    } else {
+                        Decoding::Paste(matched)
+                    }
+                }
+            };
+        }
+
+        // An ESC a read ends on is the Escape key: a key's sequence comes in
+        // one read. A sequence it starts is still read as one.
+        if let Decoding::Escape { ended: false } = self.state {
+            keys.push(Key::Other);
+            self.state = Decoding::Escape { ended: true };
+        }
+
+        keys
+    }
+}
+
+/// The key `byte` is, outside any sequence.
+fn ground(byte: u8, keys: &mut Vec<Key>) -> Decoding {
+    let key = match byte {
+        ESCAPE => return Decoding::Escape { ended: false },
+        b'r' => Key::Refresh,
+        b't' => Key::Tunnel,
+        b'w' => Key::Wifi,
+        CTRL_C => Key::Quit,
+        _ => Key::Other,
+    };
+    keys.push(key);
+
+    Decoding::Ground
 }
 
 /// Sets kitty's `fault` variable to `tab`, which kitty takes in base64, or
@@ -277,10 +413,48 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64, fault_sequence, keys, read_keys};
+    use super::{Decoder, base64, exit_on_panic, fault_sequence, read_keys};
     use crate::screen::state::{Key, Message};
+    use std::env;
     use std::io::{self, Read};
+    use std::process::Command;
     use std::sync::mpsc;
+    use std::thread;
+
+    /// Set for the copy of this test binary that the panic test starts, in
+    /// which the panic happens.
+    const PANIC_CHILD: &str = "PERCH_TEST_PANIC_CHILD";
+    const PANIC_TEST: &str =
+        "screen::shell::tests::a_panic_on_any_thread_ends_perch_with_101_and_the_terminal_restored";
+    const PANIC_MESSAGE: &str = "a worker's panic";
+
+    #[test]
+    fn a_panic_on_any_thread_ends_perch_with_101_and_the_terminal_restored() {
+        if env::var_os(PANIC_CHILD).is_some() {
+            exit_on_panic();
+            let _ = thread::spawn(|| panic!("{PANIC_MESSAGE}")).join();
+            return;
+        }
+
+        let output = Command::new(env::current_exe().expect("this test binary"))
+            .args([PANIC_TEST, "--exact", "--nocapture"])
+            .env(PANIC_CHILD, "1")
+            .output()
+            .expect("the copy ran");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(101), "{stdout:?} {stderr:?}");
+        for restored in [
+            "\x1b]1337;SetUserVar=fault\x07",
+            "\x1b[?2004l",
+            "\x1b[?25h",
+            "\x1b[?1049l",
+        ] {
+            assert!(stdout.contains(restored), "{restored:?} in {stdout:?}");
+        }
+        assert!(stderr.contains(PANIC_MESSAGE), "{stderr:?}");
+    }
 
     #[test]
     fn base64_is_rfc_4648s() {
@@ -333,9 +507,70 @@ mod tests {
 
     #[test]
     fn a_sequence_a_key_sends_is_one_unknown_key() {
-        for sequence in [&b"\x1b[A"[..], b"\x1br", b"\x1b[8;22;97t", b"\x1b"] {
+        for sequence in [
+            &b"\x1b[A"[..],
+            b"\x1br",
+            b"\x1b[8;22;97t",
+            b"\x1b",
+            b"\x1bOP",
+        ] {
             assert_eq!(keys(sequence), [Key::Other], "{sequence:?}");
         }
+    }
+
+    #[test]
+    fn the_keys_after_a_sequence_in_the_same_read_are_read() {
+        assert_eq!(keys(b"\x1b[Ar"), [Key::Other, Key::Refresh]);
+        assert_eq!(
+            keys(b"\x1bOPt\x1b[1;5Cw"),
+            [Key::Other, Key::Tunnel, Key::Other, Key::Wifi]
+        );
+        assert_eq!(keys(b"\x1br\x03"), [Key::Other, Key::Quit]);
+    }
+
+    #[test]
+    fn a_sequence_cut_short_by_a_control_ends_and_the_control_is_read() {
+        assert_eq!(keys(b"\x1b[1;\x03"), [Key::Other, Key::Quit]);
+    }
+
+    #[test]
+    fn a_paste_is_dropped_also_across_reads() {
+        assert_eq!(keys(b"\x1b[200~rtw\x1b[201~r"), [Key::Refresh]);
+
+        let mut decoder = Decoder::default();
+        let read: Vec<Key> = [&b"t\x1b[200~r"[..], b"tw", b"r\x1b[2", b"01", b"~w"]
+            .iter()
+            .flat_map(|bytes| decoder.keys(bytes))
+            .collect();
+        assert_eq!(read, [Key::Tunnel, Key::Wifi]);
+    }
+
+    #[test]
+    fn ctrl_c_ends_perch_also_inside_a_paste_that_never_ends() {
+        assert_eq!(keys(b"\x1b[200~rt\x03w"), [Key::Quit, Key::Wifi]);
+    }
+
+    #[test]
+    fn a_paste_start_split_after_its_escape_is_still_a_paste() {
+        let mut decoder = Decoder::default();
+        let read: Vec<Key> = [&b"\x1b"[..], b"[200~r", b"\x1b[201~t"]
+            .iter()
+            .flat_map(|bytes| decoder.keys(bytes))
+            .collect();
+
+        assert_eq!(read, [Key::Other, Key::Tunnel]);
+    }
+
+    #[test]
+    fn an_escape_alone_at_a_reads_end_is_a_key_and_the_next_read_starts_afresh() {
+        let mut decoder = Decoder::default();
+
+        assert_eq!(decoder.keys(b"\x1b"), [Key::Other]);
+        assert_eq!(decoder.keys(b"r"), [Key::Refresh]);
+    }
+
+    fn keys(bytes: &[u8]) -> Vec<Key> {
+        Decoder::default().keys(bytes)
     }
 
     /// Gives `chunks` one a read, then `end`.

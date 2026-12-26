@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                "nmcli radio wifi on",
+                "nmcli -t radio wifi",
                 "nmcli -t -f DEVICE,TYPE device",
                 "nmcli device connect wlan0"
             ]

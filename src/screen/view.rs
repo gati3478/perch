@@ -144,7 +144,7 @@ fn paint(line: &render::Line) -> Line<'static> {
     line.spans()
         .map(|(style, text)| {
             let paint = match style {
-                Style::Plain | Style::Detail => Paint::default(),
+                Style::Plain | Style::Detail | Style::Old => Paint::default(),
                 Style::Dim => Paint::default().fg(DIM),
                 Style::Fault => Paint::default().fg(FAULT),
                 Style::Key => Paint::default().fg(KEY),
@@ -531,6 +531,33 @@ mod tests {
             rows[1]
         );
         assert!(rows[2].ends_with("tailnet up · 12 min old"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn an_old_value_keeps_its_age_when_its_line_is_cut() {
+        let config = config();
+        let (mut state, t0) = state(&config, Some(local()), Some(net()));
+        state.update(Message::Tick { lit: false }, t0 + Duration::from_secs(720));
+
+        let rows60 = rows(&buffer(&state, &config, 60, 21));
+        assert_eq!(
+            rows60[..3],
+            [
+                " box     14 up · tunnel ok · 12 min old · last screen:proxy…",
+                " down    0 active · 0 arrived today · 12 min old",
+                " device  86 % discharging · 4.2 W · wifi 46 % … · 12 min old",
+            ]
+        );
+
+        let rows40 = rows(&buffer(&state, &config, 40, 21));
+        assert_eq!(
+            rows40[..3],
+            [
+                " box     14 up · tunnel ok · 12 min old…",
+                " down    0 active · 0 arri… · 12 min old",
+                " device  86 % discharging … · 12 min old",
+            ]
+        );
     }
 
     #[test]

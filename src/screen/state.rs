@@ -304,12 +304,12 @@ impl State {
             .is_none_or(|read| self.since(read.at) >= every)
     }
 
-    /// Whether the box's line or the downloads' shows anything but well.
+    /// Whether the box's line or the downloads' shows anything but well, or
+    /// Wi-Fi is down.
     fn fault_shows(&self) -> bool {
-        let local = self
-            .local
-            .as_ref()
-            .is_some_and(|read| read.value.tunnel != TunnelState::Ok);
+        let local = self.local.as_ref().is_some_and(|read| {
+            read.value.tunnel != TunnelState::Ok || read.value.device.wifi == WifiState::Down
+        });
         let net = self.net.as_ref().is_some_and(|read| {
             !matches!(read.value.seedbox, BoxState::Up { .. })
                 || !matches!(read.value.downloads, DownloadsState::Counts { .. })
@@ -593,10 +593,13 @@ mod tests {
     }
 
     #[test]
-    fn wifi_down_alone_is_no_reason_to_read_the_network_sooner() {
+    fn wifi_down_alone_reads_the_network_every_local_interval() {
         let mut screen = Screen::started_with(wifi_down(), net());
 
-        assert_eq!(reads(&screen.tick(30)), [&Effect::ReadLocal]);
+        assert_eq!(
+            reads(&screen.tick(30)),
+            [&Effect::ReadLocal, &Effect::ReadNet]
+        );
     }
 
     #[test]

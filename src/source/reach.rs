@@ -50,22 +50,26 @@ fn read_with(
     };
 
     let until = Instant::now() + KNOCK_BOUND;
-    let address = match lookup(runner, host) {
-        Lookup::Found(address) => address,
+    let addresses = match lookup(runner, host) {
+        Lookup::Found(addresses) => addresses,
         Lookup::NotFound => return Reach::Down,
         Lookup::NoResolver => return Reach::Unknown,
     };
-    let left = until.saturating_duration_since(Instant::now());
+    let answered = addresses.iter().enumerate().any(|(index, address)| {
+        // Shared with the addresses still to try, so one that never answers
+        // cannot take it all.
+        let left = until.saturating_duration_since(Instant::now());
+        let share = left / u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
 
-    if connect(SocketAddr::new(address, port), left) {
-        Reach::Up
-    } else {
-        Reach::Down
-    }
+        connect(SocketAddr::new(*address, port), share)
+    });
+
+    if answered { Reach::Up } else { Reach::Down }
 }
 
 enum Lookup {
-    Found(IpAddr),
+    /// Each distinct address, in the order given.
+    Found(Vec<IpAddr>),
     NotFound,
     NoResolver,
 }
@@ -74,7 +78,7 @@ enum Lookup {
 /// service of its own, so a name only mDNS knows would never be found.
 fn lookup(runner: &dyn Runner, host: &str) -> Lookup {
     if let Ok(address) = host.parse::<IpAddr>() {
-        return Lookup::Found(address);
+        return Lookup::Found(vec![address]);
     }
 
     match runner.run("getent", &["ahosts", host], None, KNOCK_BOUND) {
@@ -82,11 +86,23 @@ fn lookup(runner: &dyn Runner, host: &str) -> Lookup {
         Outcome::Exited {
             code: SUCCESS,
             stdout,
-        } => stdout
-            .split_whitespace()
-            .next()
-            .and_then(|address| address.parse::<IpAddr>().ok())
-            .map_or(Lookup::NotFound, Lookup::Found),
+        } => {
+            let mut addresses = Vec::new();
+            let listed = stdout
+                .lines()
+                .filter_map(|line| line.split_whitespace().next()?.parse::<IpAddr>().ok());
+            for address in listed {
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+            }
+
+            if addresses.is_empty() {
+                Lookup::NotFound
+            } else {
+                Lookup::Found(addresses)
+            }
+        }
         _ => Lookup::NotFound,
     }
 }
@@ -103,12 +119,16 @@ mod tests {
     use std::cell::RefCell;
     use std::net::{SocketAddr, TcpListener};
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     const CONFIG: &str = "user someone\nhostname 192.0.2.7\nport 2222\nbatchmode no\n";
     const NAMED: &str = "hostname laptop.local\nport 22\n";
     const AHOSTS: &str =
         "198.51.100.9    STREAM laptop.local\n198.51.100.9    DGRAM  \n198.51.100.9    RAW    \n";
+    const TWO_FAMILIES: &str = "2001:db8::9     STREAM laptop.local\n2001:db8::9     DGRAM  \n\
+        198.51.100.9    STREAM \n198.51.100.9    DGRAM  \n2001:db8::9     RAW    \n\
+        203.0.113.4     STREAM \n";
 
     /// Answers `ssh -G` and `getent ahosts`, each with its own outcome, and
     /// keeps what it was asked.
@@ -157,10 +177,24 @@ mod tests {
 
     /// What `read_with` says, and every address it tried to connect to.
     fn read_as(runner: &Programs, answers: bool) -> (Reach, Vec<String>) {
+        let (reach, tried) = read_answering(runner, &|_| answers);
+
+        (
+            reach,
+            tried.into_iter().map(|(address, _)| address).collect(),
+        )
+    }
+
+    /// What `read_with` says, and every address it tried to connect to with
+    /// the time it was given, when only those `answering` accepts answer.
+    fn read_answering(
+        runner: &Programs,
+        answering: &dyn Fn(SocketAddr) -> bool,
+    ) -> (Reach, Vec<(String, Duration)>) {
         let tried = RefCell::new(Vec::new());
-        let connect = |address: SocketAddr, _: Duration| {
-            tried.borrow_mut().push(address.to_string());
-            answers
+        let connect = |address: SocketAddr, within: Duration| {
+            tried.borrow_mut().push((address.to_string(), within));
+            answering(address)
         };
 
         (read_with(runner, "laptop", &connect), tried.into_inner())
@@ -198,6 +232,42 @@ mod tests {
         assert_eq!(
             asked(&runner),
             ["ssh -G laptop", "getent ahosts laptop.local"]
+        );
+    }
+
+    #[test]
+    fn each_distinct_address_is_knocked_on_in_turn_until_one_answers() {
+        let runner = programs(exited(0, NAMED), exited(0, TWO_FAMILIES));
+        let (reach, tried) = read_answering(&runner, &|address| address.is_ipv4());
+        let addresses: Vec<&str> = tried.iter().map(|(address, _)| address.as_str()).collect();
+
+        assert_eq!(reach, Reach::Up);
+        assert_eq!(addresses, ["[2001:db8::9]:22", "198.51.100.9:22"]);
+
+        let (reach, tried) = read_answering(&runner, &|_| false);
+        assert_eq!(reach, Reach::Down);
+        assert_eq!(tried.len(), 3, "{tried:?}");
+    }
+
+    #[test]
+    fn addresses_that_never_answer_share_the_knocks_second() {
+        let runner = programs(exited(0, NAMED), exited(0, TWO_FAMILIES));
+        let given = RefCell::new(Vec::new());
+        let never_answers = |_: SocketAddr, within: Duration| {
+            given.borrow_mut().push(within);
+            thread::sleep(within);
+            false
+        };
+        let started = Instant::now();
+
+        assert_eq!(read_with(&runner, "laptop", &never_answers), Reach::Down);
+        let given = given.into_inner();
+        assert_eq!(given.len(), 3, "{given:?}");
+        assert!(given[0] <= Duration::from_secs(1) / 3, "{given:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1100),
+            "{:?}",
+            started.elapsed()
         );
     }
 

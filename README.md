@@ -18,8 +18,9 @@ helper it started itself (an ssh `ProxyCommand`, say) is not. Of anything they
 print, only printable ASCII, tab and newline are kept.
 perch's own connections are knocks, each within 1 s: on the tunnel's local
 forward, on 127.0.0.1, and under `--watch` on the ssh port of each menu entry
-that names an `ssh_host`, at the address `ssh -G` gives, a name looked up
-through `getent ahosts`, since a static build has no mDNS of its own. The qBittorrent key and the Miniflux token reach `curl` as a header
+that names an `ssh_host`, at the address `ssh -G` gives, or for a name at each
+address `getent ahosts` gives in turn until one answers, the second shared
+among them, since a static build has no mDNS of its own. The qBittorrent key and the Miniflux token reach `curl` as a header
 on its standard input, never as an argument. Each is its file's first line,
 ended by a carriage return or a newline; one with any other control character
 in it is not sent.
@@ -114,7 +115,7 @@ as arguments, so none may be empty or start with `-`; `url` must start with
 
 ## Exit codes
 
-The one-shot's; `--watch` exits 0 once up. The first row that holds decides the code.
+The one-shot's; `--watch` exits 0 once up, 101 on a panic. The first row that holds decides the code.
 
 | Code | When                                                                                                         |
 | ---- | ------------------------------------------------------------------------------------------------------------ |
@@ -145,12 +146,15 @@ The device line never changes the code.
 
 The same three lines, kept up and read again: this device every
 `local_every_s`, the network every `net_every_s`, both every `local_every_s`
-while either line shows a fault, nothing while the panel is off (the first
-`*/bl_power` under `backlight` is not `0`; one that cannot be read is lit).
+while the box or down line shows a fault or Wi-Fi is down, nothing while
+the panel is off (the first `*/bl_power` under `backlight` is not `0`; one
+that cannot be read is lit).
 When the panel comes on, this device is read at once, the network too if its
-last read is older than `net_every_s` or a fault shows. Until a value is
-first read it is drawn as `…`; a value older than twice its interval is drawn
-with its age (`· 12 min old`).
+last read is older than `net_every_s`, a fault shows or Wi-Fi is down. Until
+a value is first read it is drawn as `…`; a value older than twice its interval is drawn
+with its age (`· 12 min old`), which a line too long for its terminal
+keeps while it can: the right-hand part goes first, then the text before
+the age.
 
 Under the three lines, each drawn only when it applies:
 
@@ -167,12 +171,15 @@ Under the three lines, each drawn only when it applies:
 | ------ | ---------------------------------------------------------------------------------------- |
 | `r`    | Reads both again; "refreshing…" until both are back                                      |
 | `t`    | While the tunnel's fault line is drawn: `systemctl --user reset-failed` and `restart` the unit, then waits up to 5 s for its forward |
-| `w`    | While Wi-Fi's fault line is drawn: `nmcli radio wifi on`, then `nmcli device connect` on the first Wi-Fi device, 20 s at most |
+| `w`    | While Wi-Fi's fault line is drawn: a radio that is off is turned on (`nmcli radio wifi on`) and NetworkManager's own join waited for; with the radio on, `nmcli device connect` on the first Wi-Fi device; 20 s at most |
 | Ctrl+C | Ends perch                                                                               |
 
 Keys are lower case. A key pressed while `t` or `w` runs is dropped, and the
 hint line names what runs; Ctrl+C still ends perch. Any other key does
-nothing. The menu's keys are the terminal's to handle: perch only draws them.
+nothing, and a paste is no keys: perch turns the terminal's bracketed paste
+on while it is up and drops what comes between its markers, but for a
+Ctrl+C, which ends perch there too. The menu's keys
+are the terminal's to handle: perch only draws them.
 
 The terminal gets the config's `title` (`OSC 2`), and while a `go_to`
 service is down, kitty's window variable `fault` set to its tab, in base64
@@ -182,7 +189,9 @@ perch ends.
 `--watch` needs a terminal on stdin and stdout; without one, or with a bad
 config, it prints one line and exits 2. Once up it never ends because a
 source failed: it ends with 0 on Ctrl+C, TERM, HUP or INT, or when its
-terminal closes, leaving the alternate screen and raw mode as it found them.
+terminal closes, leaving the alternate screen, raw mode and bracketed paste
+as it found them. A panic, on any thread, ends it with 101, the terminal
+restored the same way as far as it still takes writes.
 A program it was running when it ended is left to its own end.
 
 ## Output

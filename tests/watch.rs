@@ -22,6 +22,14 @@ const LEAVE_ALTERNATE: &str = "\u{1b}[?1049l";
 const HIDE_CURSOR: &str = "\u{1b}[?25l";
 const SHOW_CURSOR: &str = "\u{1b}[?25h";
 const UNSET_FAULT: &str = "\u{1b}]1337;SetUserVar=fault\u{7}";
+/// The fault variable set to `torrent`, in base64.
+const SET_TORRENT: &str = "\u{1b}]1337;SetUserVar=fault=dG9ycmVudA==\u{7}";
+const PASTE_ON: &str = "\u{1b}[?2004h";
+const PASTE_OFF: &str = "\u{1b}[?2004l";
+/// Between two writes to the pty, so perch reads them apart.
+const READ_APART: Duration = Duration::from_millis(100);
+/// Long enough for a key perch read to have started a read of its own.
+const SETTLE: Duration = Duration::from_millis(500);
 const CTRL_C: &[u8] = b"\x03";
 /// What the wrapper prints once perch has ended, before `stty -a`.
 const ENDED: &str = "perch ended ";
@@ -257,6 +265,11 @@ fn collector_calls(sandbox: &Sandbox) -> usize {
     sandbox.log("ssh").matches("perch-collect").count()
 }
 
+/// Reads of this device: each asks nmcli for the Wi-Fi list once.
+fn local_reads(sandbox: &Sandbox) -> usize {
+    sandbox.log("nmcli").lines().count()
+}
+
 /// The terminal's modes as `stty -a` printed them after perch ended.
 fn modes_after(transcript: &str) -> Vec<String> {
     let (_, after) = transcript.split_once(ENDED).expect("perch ended");
@@ -287,6 +300,21 @@ fn last_session(transcript: &str) -> &str {
     session
 }
 
+/// The alternate screen left, the fault variable unset, the cursor shown
+/// and bracketed paste off after they were last hidden and turned on, and
+/// the terminal's modes cooked.
+fn assert_restored(transcript: &str) {
+    let session = last_session(transcript);
+
+    assert!(session.contains(LEAVE_ALTERNATE), "{session:?}");
+    assert!(session.contains(UNSET_FAULT), "{session:?}");
+    for (on, off) in [(HIDE_CURSOR, SHOW_CURSOR), (PASTE_ON, PASTE_OFF)] {
+        let (_, after_on) = session.rsplit_once(on).unwrap_or_else(|| panic!("{on:?}"));
+        assert!(after_on.contains(off), "{off:?} in {after_on:?}");
+    }
+    assert_cooked(transcript);
+}
+
 #[test]
 fn it_draws_and_r_reads_again() {
     let sandbox = Sandbox::well();
@@ -301,8 +329,11 @@ fn it_draws_and_r_reads_again() {
         "the window's title"
     );
 
+    wait(|| local_reads(&sandbox) == 1, || sandbox.log("nmcli"));
+
     screen.type_bytes(b"r");
     wait(|| collector_calls(&sandbox) == 2, || sandbox.log("ssh"));
+    wait(|| local_reads(&sandbox) == 2, || sandbox.log("nmcli"));
 
     screen.resize(ROWS, 60);
     screen.wait_for_drawn("↑/↓…");
@@ -322,15 +353,8 @@ fn term_ends_it_with_0_and_the_terminal_restored() {
 
     screen.wait_for(&format!("{ENDED}0"));
     screen.wait_for("icanon");
-    let transcript = screen.transcript();
-    let session = last_session(&transcript);
 
-    assert!(session.contains(LEAVE_ALTERNATE), "{session:?}");
-    assert!(session.contains(UNSET_FAULT), "{session:?}");
-    assert!(session.contains(HIDE_CURSOR), "{session:?}");
-    let (_, after_last_hide) = session.rsplit_once(HIDE_CURSOR).expect("hidden");
-    assert!(after_last_hide.contains(SHOW_CURSOR), "{after_last_hide:?}");
-    assert_cooked(&transcript);
+    assert_restored(&screen.transcript());
     assert_eq!(screen.ended(), Some(0));
 }
 
@@ -343,10 +367,33 @@ fn ctrl_c_typed_ends_it_with_0_and_the_terminal_restored() {
     screen.type_bytes(CTRL_C);
     screen.wait_for(&format!("{ENDED}0"));
     screen.wait_for("icanon");
-    let transcript = screen.transcript();
 
-    assert!(last_session(&transcript).contains(LEAVE_ALTERNATE));
-    assert_cooked(&transcript);
+    assert_restored(&screen.transcript());
+    assert_eq!(screen.ended(), Some(0));
+}
+
+#[test]
+fn a_paste_is_dropped_and_bracketed_paste_is_on_while_the_screen_is_up() {
+    let sandbox = Sandbox::well();
+    let mut screen = Screen::start(&sandbox, Start::Wrapped);
+    screen.wait_for_drawn("tailnet up");
+    wait(|| collector_calls(&sandbox) == 1, || sandbox.log("ssh"));
+    screen.wait_for(PASTE_ON);
+
+    for bytes in [&b"\x1b[200~"[..], b"r", b"tw", b"\x1b[201~"] {
+        screen.type_bytes(bytes);
+        thread::sleep(READ_APART);
+    }
+    thread::sleep(SETTLE);
+    assert_eq!(collector_calls(&sandbox), 1, "a pasted r read again");
+
+    screen.type_bytes(b"r");
+    wait(|| collector_calls(&sandbox) == 2, || sandbox.log("ssh"));
+
+    screen.type_bytes(CTRL_C);
+    screen.wait_for(&format!("{ENDED}0"));
+    screen.wait_for("icanon");
+    assert_restored(&screen.transcript());
     assert_eq!(screen.ended(), Some(0));
 }
 
@@ -381,19 +428,54 @@ fn the_terminal_closed_under_it_ends_it_at_once() {
     assert_eq!(code, Some(0));
 }
 
+/// Waits for `text` among what perch wrote after the last `after`.
+fn wait_for_after(screen: &Screen, after: &str, text: &str) {
+    let written = || {
+        let transcript = screen.transcript();
+        transcript
+            .rsplit_once(after)
+            .map(|(_, written)| written.to_owned())
+    };
+    wait(
+        || written().is_some_and(|written| written.contains(text)),
+        || format!("{text:?} after {after:?} in {:?}", written()),
+    );
+}
+
 #[test]
 fn a_down_service_with_a_tab_sets_the_fault_variable_and_its_end_unsets_it() {
     let sandbox = Sandbox::well();
-    sandbox.frame(&fixture("down").replace(
+    let down = fixture("down").replace(
         "--- end ---\n",
         "?\t2026-12-25 17:45:01  sonarr           UP -> DOWN\n--- end ---\n",
-    ));
+    );
+    sandbox.frame(&down);
     sandbox.screen("\n[[screen.go_to]]\nservice = \"qbittorrent\"\ntab = \"torrent\"\n");
     let screen = Screen::start(&sandbox, Start::Wrapped);
 
-    screen.wait_for("\u{1b}]1337;SetUserVar=fault=dG9ycmVudA==\u{7}");
+    screen.wait_for(SET_TORRENT);
     screen.wait_for_drawn("is down on the box");
     screen.wait_for_drawn("qbittorrent UP -> DOWN");
+    let rows = drawn(&screen.transcript());
+    assert!(
+        rows.iter().any(|row| row.starts_with(" recent ")),
+        "{rows:#?}"
+    );
+
+    // The service's end, while perch runs.
+    sandbox.frame(&fixture("well"));
+    screen.type_bytes(b"r");
+    wait_for_after(&screen, SET_TORRENT, UNSET_FAULT);
+    let rows = || drawn(&screen.transcript());
+    wait(
+        || !rows().iter().any(|row| row.contains("is down on the box")),
+        || format!("{:#?}", rows()),
+    );
+
+    // perch's end, with the service down again.
+    sandbox.frame(&down);
+    screen.type_bytes(b"r");
+    wait_for_after(&screen, UNSET_FAULT, SET_TORRENT);
     screen.type_bytes(CTRL_C);
     screen.wait_for(&format!("{ENDED}0"));
 
@@ -402,11 +484,6 @@ fn a_down_service_with_a_tab_sets_the_fault_variable_and_its_end_unsets_it() {
         .rsplit_once("\u{1b}]1337;SetUserVar=fault")
         .expect("set");
     assert!(last.starts_with('\u{7}'), "last set: {last:?}");
-    let rows = drawn(&transcript);
-    assert!(
-        rows.iter().any(|row| row.starts_with(" recent ")),
-        "{rows:#?}"
-    );
     assert!(
         !transcript.contains("sonarr"),
         "an age of ? is no transition"
