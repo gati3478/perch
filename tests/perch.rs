@@ -511,12 +511,16 @@ fn hours_left_are_the_packs_energy_above_empty_over_the_watts_drawn() {
 
 #[test]
 fn hours_left_are_not_drawn_on_the_charger_nor_without_watts() {
-    let sandbox = on_battery("60", "0", PACK);
-    assert_eq!(
-        device_line(&sandbox.run()),
-        " device  60 % discharging · 0.0 W · wifi 48 % · tailnet up",
-    );
+    // Just off the charger a gauge can still read next to nothing.
+    for power_now in ["0", "-1", "-49999"] {
+        assert_eq!(
+            device_line(&on_battery("60", power_now, PACK).run()),
+            " device  60 % discharging · 0.0 W · wifi 48 % · tailnet up",
+            "{power_now}"
+        );
+    }
 
+    let sandbox = on_battery("60", "0", PACK);
     std::fs::write(
         sandbox.power_supply.join("axp20x-battery/status"),
         "Charging\n",

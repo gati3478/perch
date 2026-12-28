@@ -91,7 +91,7 @@ newsboat_config = "~/.config/newsboat/config"   # its miniflux-url (http:// or h
 power_supply = "/sys/class/power_supply"   # optional, this is the default
 
 [device.pack]                    # optional: with it, hours left are drawn while discharging
-wh = 26                          # 1 to 1000: what the battery gives from 100 % down to empty_at, as measured
+wh = 26                          # a whole number, 1 to 1000: what the battery gives from 100 % down to empty_at, as measured
 empty_at = 3                     # default 0, at most 99: the percent at which this device turns itself off
 
 [screen]                         # optional, every key in it too; the one-shot checks it and draws none of it
@@ -118,7 +118,8 @@ as arguments, so none may be empty or start with `-`; `url` must start with
 `label` and `tab`, which reach the terminal; every other character is kept.
 
 Hours left are the pack's energy above `empty_at` over the watts being drawn:
-`~6 h left`, tens of minutes under two hours. They are as good as the gauge's
+`~6 h left`, tens of minutes under two hours, `<10 min left` at the end,
+nothing while the draw reads 0.0 W. They are as good as the gauge's
 percent. The watts are drawn by their size, since some gauges report a
 discharge as negative.
 

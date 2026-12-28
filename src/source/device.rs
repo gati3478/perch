@@ -143,12 +143,16 @@ impl Battery for SysfsBattery {
 }
 
 /// How long the pack's energy above `empty_at` lasts at this draw; nothing
-/// when nothing is drawn.
+/// when the draw rounds to 0.0 W.
 fn minutes_left(pack: PackConfig, percent: u64, microwatts: u64) -> Option<u64> {
-    let above_empty = percent.min(FULL_PERCENT).saturating_sub(pack.empty_at);
+    if microwatts < HALF_A_DECIWATT {
+        return None;
+    }
 
-    (pack.wh * MICROWATT_MINUTES_PER_WH * above_empty / (FULL_PERCENT - pack.empty_at))
-        .checked_div(microwatts)
+    let above_empty = percent.min(FULL_PERCENT).saturating_sub(pack.empty_at);
+    let energy = pack.wh * MICROWATT_MINUTES_PER_WH * above_empty / (FULL_PERCENT - pack.empty_at);
+
+    Some(energy / microwatts)
 }
 
 fn status(directory: &Path) -> String {
