@@ -1,6 +1,7 @@
 //! This device: battery, Wi-Fi, tailnet.
 
 use super::{LOCAL_DEADLINE, SUCCESS, first_line};
+use crate::config::PackConfig;
 use crate::runner::{Outcome, Runner};
 use crate::text::sanitize;
 use serde_json::Value;
@@ -15,6 +16,11 @@ const POWER_NOW: &str = "power_now";
 /// µW in a tenth of a watt, and half of it, to round to the nearest tenth.
 const MICROWATTS_PER_DECIWATT: u64 = 100_000;
 const HALF_A_DECIWATT: u64 = 50_000;
+/// What the kernel calls a battery in use, in the lower case kept here.
+pub const DISCHARGING: &str = "discharging";
+const FULL_PERCENT: u64 = 100;
+/// A watt-hour in µW for a minute, the unit the gauge's draw divides.
+const MICROWATT_MINUTES_PER_WH: u64 = 60_000_000;
 const ACTIVE_WIFI: &str = "yes:";
 /// The access points nmcli knows, without a scan of its own.
 const WIFI_LIST: [&str; 8] = [
@@ -51,6 +57,8 @@ pub enum BatteryState {
         percent: u64,
         status: String,
         deciwatts: Option<u64>,
+        /// At the present draw; only while discharging, from a known pack.
+        minutes_left: Option<u64>,
     },
     Unknown,
 }
@@ -77,11 +85,12 @@ pub trait Battery: Sync {
 /// Reads the first `*-battery` directory under a power-supply directory.
 pub struct SysfsBattery {
     power_supply: PathBuf,
+    pack: Option<PackConfig>,
 }
 
 impl SysfsBattery {
-    pub fn new(power_supply: PathBuf) -> Self {
-        Self { power_supply }
+    pub fn new(power_supply: PathBuf, pack: Option<PackConfig>) -> Self {
+        Self { power_supply, pack }
     }
 }
 
@@ -110,25 +119,36 @@ impl Battery for SysfsBattery {
         let Some(directory) = self.directory() else {
             return BatteryState::Unknown;
         };
-        let number = |name: &str| {
-            first_line(&directory.join(name))?
-                .trim()
-                .parse::<u64>()
-                .ok()
-        };
-        let Some(percent) = number(CAPACITY) else {
+        let value = |name: &str| Some(first_line(&directory.join(name))?.trim().to_owned());
+        let Some(percent) = value(CAPACITY).and_then(|text| text.parse().ok()) else {
             return BatteryState::Unknown;
         };
+        // Some gauges read a discharge as a negative draw: its size is meant.
+        let microwatts = value(POWER_NOW)
+            .and_then(|text| text.parse::<i64>().ok())
+            .map(i64::unsigned_abs);
+        let status = status(&directory);
 
         BatteryState::Known {
             percent,
-            status: status(&directory),
-            // A draw too large to round is left out, as an unreadable one is.
-            deciwatts: number(POWER_NOW).and_then(|microwatts| {
-                Some(microwatts.checked_add(HALF_A_DECIWATT)? / MICROWATTS_PER_DECIWATT)
-            }),
+            deciwatts: microwatts
+                .map(|microwatts| (microwatts + HALF_A_DECIWATT) / MICROWATTS_PER_DECIWATT),
+            minutes_left: self
+                .pack
+                .filter(|_| status == DISCHARGING)
+                .and_then(|pack| minutes_left(pack, percent, microwatts?)),
+            status,
         }
     }
+}
+
+/// How long the pack's energy above `empty_at` lasts at this draw; nothing
+/// when nothing is drawn.
+fn minutes_left(pack: PackConfig, percent: u64, microwatts: u64) -> Option<u64> {
+    let above_empty = percent.min(FULL_PERCENT).saturating_sub(pack.empty_at);
+
+    (pack.wh * MICROWATT_MINUTES_PER_WH * above_empty / (FULL_PERCENT - pack.empty_at))
+        .checked_div(microwatts)
 }
 
 fn status(directory: &Path) -> String {

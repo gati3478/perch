@@ -18,6 +18,8 @@ const OPTION_PREFIX: char = '-';
 const HTTP_SCHEMES: [&str; 2] = ["http://", "https://"];
 const DEFAULT_GRACE_RESTARTS: u64 = 3;
 const DEFAULT_POWER_SUPPLY: &str = "/sys/class/power_supply";
+const PACK_WH: std::ops::RangeInclusive<u64> = 1..=1000;
+const PACK_EMPTY_AT: std::ops::RangeInclusive<u64> = 0..=99;
 const DEFAULT_LOCAL_EVERY_S: u64 = 30;
 const DEFAULT_NET_EVERY_S: u64 = 300;
 const DEFAULT_RECENT_WITHIN_S: u64 = 86400;
@@ -72,6 +74,17 @@ pub struct FeedsConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub power_supply: PathBuf,
+    /// Without it no hours left are drawn.
+    pub pack: Option<PackConfig>,
+}
+
+/// The battery as measured, since a gauge's own energy can be a constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackConfig {
+    /// What it gives from 100 % down to `empty_at`, in Wh.
+    pub wh: u64,
+    /// The percent at which the device turns itself off.
+    pub empty_at: u64,
 }
 
 /// What `--watch` draws and how often it reads; the one-shot reads none of it.
@@ -174,12 +187,22 @@ struct RawFeeds {
 struct RawDevice {
     #[serde(default = "default_power_supply")]
     power_supply: String,
+    pack: Option<RawPack>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPack {
+    wh: u64,
+    #[serde(default)]
+    empty_at: u64,
 }
 
 impl Default for RawDevice {
     fn default() -> Self {
         Self {
             power_supply: default_power_supply(),
+            pack: None,
         }
     }
 }
@@ -312,6 +335,7 @@ fn parse(text: &str, home: &Path) -> Result<Config, String> {
     if !is_http(&raw.downloads.url) {
         return Err("downloads.url must start with http:// or https://".to_owned());
     }
+    let pack = raw.device.pack.map(pack).transpose()?;
     let screen = screen(raw.screen, home)?;
 
     Ok(Config {
@@ -335,24 +359,37 @@ fn parse(text: &str, home: &Path) -> Result<Config, String> {
         },
         device: DeviceConfig {
             power_supply: expand_home(&raw.device.power_supply, home),
+            pack,
         },
         screen,
     })
 }
 
-fn screen(raw: RawScreen, home: &Path) -> Result<ScreenConfig, String> {
-    for (key, value) in [
-        ("screen.local_every_s", raw.local_every_s),
-        ("screen.net_every_s", raw.net_every_s),
-    ] {
-        if !INTERVALS_S.contains(&value) {
-            return Err(format!(
-                "{key} is {value}, outside {} to {}",
-                INTERVALS_S.start(),
-                INTERVALS_S.end()
-            ));
-        }
+fn pack(raw: RawPack) -> Result<PackConfig, String> {
+    within("device.pack.wh", raw.wh, &PACK_WH)?;
+    within("device.pack.empty_at", raw.empty_at, &PACK_EMPTY_AT)?;
+
+    Ok(PackConfig {
+        wh: raw.wh,
+        empty_at: raw.empty_at,
+    })
+}
+
+fn within(key: &str, value: u64, range: &std::ops::RangeInclusive<u64>) -> Result<(), String> {
+    if range.contains(&value) {
+        return Ok(());
     }
+
+    Err(format!(
+        "{key} is {value}, outside {} to {}",
+        range.start(),
+        range.end()
+    ))
+}
+
+fn screen(raw: RawScreen, home: &Path) -> Result<ScreenConfig, String> {
+    within("screen.local_every_s", raw.local_every_s, &INTERVALS_S)?;
+    within("screen.net_every_s", raw.net_every_s, &INTERVALS_S)?;
 
     let mut menu: Vec<MenuEntry> = Vec::new();
     for (number, entry) in (1..).zip(raw.menu) {
@@ -453,6 +490,7 @@ pub(crate) fn fake_config() -> Config {
         },
         device: DeviceConfig {
             power_supply: PathBuf::from(NOWHERE),
+            pack: None,
         },
         screen: ScreenConfig {
             title: String::new(),

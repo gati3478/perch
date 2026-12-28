@@ -217,6 +217,7 @@ mod tests {
                     percent: 86,
                     status: "discharging".to_owned(),
                     deciwatts: Some(42),
+                    minutes_left: None,
                 },
                 wifi: WifiState::Signal(46),
                 tailnet: TailnetState::Up,
@@ -691,6 +692,7 @@ mod tests {
                     percent: 15,
                     status: "discharging".to_owned(),
                     deciwatts: None,
+                    minutes_left: None,
                 },
                 ..local().device
             },

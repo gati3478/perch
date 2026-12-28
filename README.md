@@ -90,6 +90,10 @@ newsboat_config = "~/.config/newsboat/config"   # its miniflux-url (http:// or h
 [device]
 power_supply = "/sys/class/power_supply"   # optional, this is the default
 
+[device.pack]                    # optional: with it, hours left are drawn while discharging
+wh = 26                          # 1 to 1000: what the battery gives from 100 % down to empty_at, as measured
+empty_at = 3                     # default 0, at most 99: the percent at which this device turns itself off
+
 [screen]                         # optional, every key in it too; the one-shot checks it and draws none of it
 title = "home"                   # the window's title; default empty
 local_every_s = 30               # default 30, 1 to 3600: how often this device is read
@@ -113,6 +117,11 @@ as arguments, so none may be empty or start with `-`; `url` must start with
 `http://` or `https://`. Control characters are dropped from `title`, `hint`,
 `label` and `tab`, which reach the terminal; every other character is kept.
 
+Hours left are the pack's energy above `empty_at` over the watts being drawn:
+`~6 h left`, tens of minutes under two hours. They are as good as the gauge's
+percent. The watts are drawn by their size, since some gauges report a
+discharge as negative.
+
 ## Exit codes
 
 The one-shot's; `--watch` exits 0 once up, 101 on a panic. The first row that holds decides the code.
@@ -133,7 +142,7 @@ The device line never changes the code.
 ```
  box     14 up · tunnel ok                                             checked 6 min ago
  down    0 active · 0 arrived today                                     feeds 790 unread
- device  86 % discharging · 4.2 W · wifi down · tailnet up
+ device  86 % discharging · 4.2 W · ~5 h left · wifi down · tailnet up
          wifi down                                                         [w] reconnect
          radarr is down on the box                                      [Enter] go to it
 

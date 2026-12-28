@@ -183,7 +183,7 @@ impl Shell {
         let sender = self.sender.clone();
 
         thread::spawn(move || {
-            let battery = SysfsBattery::new(config.device.power_supply.clone());
+            let battery = SysfsBattery::new(config.device.power_supply.clone(), config.device.pack);
             let local = glance::read_local(&SystemRunner, &battery, &config);
             let _ = sender.send(Message::LocalRead(local));
         });

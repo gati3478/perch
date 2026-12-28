@@ -454,6 +454,108 @@ fn a_power_draw_past_any_number_is_left_out_as_an_unreadable_one_is() {
     }
 }
 
+/// A device on battery: the gauge's percent and its watts, and the pack's own
+/// figures in the config unless `pack` is empty.
+fn on_battery(percent: &str, power_now: &str, pack: &str) -> Sandbox {
+    let sandbox = Sandbox::well();
+    let battery = sandbox.power_supply.join("axp20x-battery");
+    for (name, value) in [
+        ("status", "Discharging"),
+        ("capacity", percent),
+        ("power_now", power_now),
+    ] {
+        std::fs::write(battery.join(name), format!("{value}\n")).expect("write");
+    }
+    let config = std::fs::read_to_string(sandbox.config_path()).expect("read");
+    std::fs::write(sandbox.config_path(), format!("{config}\n{pack}")).expect("write");
+
+    sandbox
+}
+
+const PACK: &str = "[device.pack]\nwh = 26\nempty_at = 3\n";
+
+#[test]
+fn a_gauge_that_reads_a_discharge_as_negative_watts_is_read_by_its_size() {
+    let run = on_battery("86", "-4210000", "").run();
+
+    assert_eq!(
+        device_line(&run),
+        " device  86 % discharging · 4.2 W · wifi 48 % · tailnet up",
+    );
+}
+
+#[test]
+fn hours_left_are_the_packs_energy_above_empty_over_the_watts_drawn() {
+    // 26 Wh from 100 % to 3 %, at the watts beside each percent.
+    let cases = [
+        ("100", "-3349000", "~8 h left"),
+        ("51", "-3349000", "~4 h left"),
+        ("28", "-3349000", "~2 h left"),
+        ("27", "-3349000", "~110 min left"),
+        ("7", "-3349000", "~10 min left"),
+        ("5", "-3349000", "<10 min left"),
+        ("3", "-3349000", "<10 min left"),
+        ("1", "-3349000", "<10 min left"),
+        ("100", "3349000", "~8 h left"),
+    ];
+
+    for (percent, power_now, left) in cases {
+        let run = on_battery(percent, power_now, PACK).run();
+
+        assert_eq!(
+            device_line(&run),
+            format!(" device  {percent} % discharging · 3.3 W · {left} · wifi 48 % · tailnet up"),
+        );
+    }
+}
+
+#[test]
+fn hours_left_are_not_drawn_on_the_charger_nor_without_watts() {
+    let sandbox = on_battery("60", "0", PACK);
+    assert_eq!(
+        device_line(&sandbox.run()),
+        " device  60 % discharging · 0.0 W · wifi 48 % · tailnet up",
+    );
+
+    std::fs::write(
+        sandbox.power_supply.join("axp20x-battery/status"),
+        "Charging\n",
+    )
+    .expect("write");
+    std::fs::write(
+        sandbox.power_supply.join("axp20x-battery/power_now"),
+        "7216800\n",
+    )
+    .expect("write");
+    assert_eq!(
+        device_line(&sandbox.run()),
+        " device  60 % charging · 7.2 W · wifi 48 % · tailnet up",
+    );
+}
+
+#[test]
+fn a_pack_that_could_give_nothing_is_an_invalid_config() {
+    for (pack, why) in [
+        (
+            "[device.pack]\nwh = 0\n",
+            "device.pack.wh is 0, outside 1 to 1000",
+        ),
+        (
+            "[device.pack]\nwh = 1001\n",
+            "device.pack.wh is 1001, outside 1 to 1000",
+        ),
+        (
+            "[device.pack]\nwh = 26\nempty_at = 100\n",
+            "device.pack.empty_at is 100, outside 0 to 99",
+        ),
+    ] {
+        let run = on_battery("60", "-3349000", pack).run();
+
+        assert_eq!(run.code, 2, "{pack}");
+        assert!(run.stderr.contains(why), "{pack}: {}", run.stderr);
+    }
+}
+
 #[test]
 fn wifi_down_is_said_and_changes_no_verdict() {
     let sandbox = Sandbox::well();
@@ -715,7 +817,7 @@ fn version_is_the_package_version() {
     command.arg("--version");
     let run = sandbox.run_with(command);
 
-    assert_eq!((run.code, run.stdout.as_str()), (0, "perch 0.2.1\n"));
+    assert_eq!((run.code, run.stdout.as_str()), (0, "perch 0.3.0\n"));
 }
 
 #[test]

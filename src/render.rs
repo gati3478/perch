@@ -1,7 +1,7 @@
 //! The glance as lines at a width: the one-shot's three, and the screen's.
 
 use crate::glance::Glance;
-use crate::source::device::{BatteryState, DeviceState, TailnetState, WifiState};
+use crate::source::device::{BatteryState, DISCHARGING, DeviceState, TailnetState, WifiState};
 use crate::source::downloads::DownloadsState;
 use crate::source::feeds::FeedsState;
 use crate::source::seedbox::{BoxState, Report, Transition};
@@ -32,7 +32,10 @@ const DAY_S: u64 = 24 * HOUR_S;
 const DECIWATTS_PER_WATT: u64 = 10;
 /// A battery this low or lower is drawn as a fault while it discharges.
 const LOW_BATTERY_PERCENT: u64 = 15;
-const DISCHARGING: &str = "discharging";
+/// Hours left are drawn in whole hours from here up, in tens of minutes below.
+const WHOLE_HOURS_FROM_MIN: u64 = 120;
+const MINUTES_PER_HOUR: u64 = 60;
+const LEFT_STEP_MIN: u64 = 10;
 /// Where a fault line's and a transition's text starts: under the values.
 const INDENT: &str = "         ";
 const RECENT_LABEL: &str = "recent";
@@ -462,12 +465,26 @@ fn down_parts(status: &Status<'_>) -> (Line, Line) {
     }
 }
 
+/// A time left, no finer than a draw that changes by the minute can say.
+fn left(minutes: u64) -> String {
+    if minutes >= WHOLE_HOURS_FROM_MIN {
+        let hours = (minutes + MINUTES_PER_HOUR / 2) / MINUTES_PER_HOUR;
+        return format!("~{hours} h");
+    }
+
+    match minutes / LEFT_STEP_MIN * LEFT_STEP_MIN {
+        0 => format!("<{LEFT_STEP_MIN} min"),
+        minutes => format!("~{minutes} min"),
+    }
+}
+
 fn device_text(device: &DeviceState) -> Line {
     let battery = match &device.battery {
         BatteryState::Known {
             percent,
             status,
             deciwatts,
+            minutes_left,
         } => {
             let text = format!("{percent} % {status}").trim_end().to_owned();
             let line = if *percent <= LOW_BATTERY_PERCENT && status == DISCHARGING {
@@ -475,12 +492,16 @@ fn device_text(device: &DeviceState) -> Line {
             } else {
                 Line::default().plain(text)
             };
-            match deciwatts {
+            let line = match deciwatts {
                 Some(deciwatts) => line.plain(format!(
                     "{SEPARATOR}{}.{} W",
                     deciwatts / DECIWATTS_PER_WATT,
                     deciwatts % DECIWATTS_PER_WATT,
                 )),
+                None => line,
+            };
+            match minutes_left {
+                Some(minutes) => line.plain(format!("{SEPARATOR}{} left", left(*minutes))),
                 None => line,
             }
         }
@@ -558,6 +579,7 @@ mod tests {
                     percent: 95,
                     status: "charging".to_owned(),
                     deciwatts: Some(65),
+                    minutes_left: None,
                 },
                 wifi: WifiState::Signal(48),
                 tailnet: TailnetState::Up,
@@ -783,6 +805,7 @@ mod tests {
                     percent,
                     status: status.to_owned(),
                     deciwatts: Some(42),
+                    minutes_left: None,
                 },
                 ..well().device
             },

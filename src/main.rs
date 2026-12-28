@@ -62,7 +62,7 @@ fn main() -> ExitCode {
         };
     }
 
-    let battery = SysfsBattery::new(config.device.power_supply.clone());
+    let battery = SysfsBattery::new(config.device.power_supply.clone(), config.device.pack);
     let glance = Glance::gather(
         &SystemRunner,
         &battery,
