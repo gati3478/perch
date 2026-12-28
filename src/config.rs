@@ -81,9 +81,9 @@ pub struct DeviceConfig {
 /// The battery as measured, since a gauge's own energy can be a constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackConfig {
-    /// What it gives from 100 % down to `empty_at`, in Wh.
+    /// What it gives from 100 % until the device is off, in Wh.
     pub wh: u64,
-    /// The percent at which the device turns itself off.
+    /// The percent at which the hours reach zero.
     pub empty_at: u64,
 }
 
