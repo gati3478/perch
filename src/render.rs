@@ -67,6 +67,7 @@ pub fn render(glance: &Glance, width: usize, colour: bool) -> Vec<String> {
         downloads: Some(&glance.downloads),
         feeds: Some(glance.feeds),
         device: Some(&glance.device),
+        plan: None,
         net_since_s: 0,
         net_old_s: None,
         local_old_s: None,
@@ -87,6 +88,8 @@ pub struct Status<'a> {
     pub downloads: Option<&'a DownloadsState>,
     pub feeds: Option<FeedsState>,
     pub device: Option<&'a DeviceState>,
+    /// The key that changes the power plan, and the plan's name.
+    pub plan: Option<(char, &'a str)>,
     /// Seconds since the network was read, added to the ages the box gave.
     pub net_since_s: u64,
     /// The network's values' age, drawn beside them when some.
@@ -111,7 +114,7 @@ pub fn status_lines(status: &Status<'_>, width: usize) -> [Line; 3] {
         row(label("down").append(down_text), Some(down_right), width),
         row(
             label("device").append(device.append(old(status.local_old_s))),
-            None,
+            status.plan.map(|(key, name)| keyed(&key.to_string(), name)),
             width,
         ),
     ]
@@ -121,12 +124,16 @@ pub fn status_lines(status: &Status<'_>, width: usize) -> [Line; 3] {
 /// tunnel`. The key stays; the fault's text is what is cut.
 pub fn fault_row(text: &str, key: &str, action: &str, width: usize) -> Line {
     let left = Line::default().plain(INDENT).fault(text);
-    let right = Line::default()
+
+    keyed_row(left, keyed(key, action), width)
+}
+
+/// `[t] restart the tunnel`, the key aqua.
+fn keyed(key: &str, text: &str) -> Line {
+    Line::default()
         .plain("[")
         .key(key)
-        .plain(format!("] {action}"));
-
-    keyed_row(left, right, width)
+        .plain(format!("] {text}"))
 }
 
 /// One transition of the recent block, `seconds_since` after it was read;

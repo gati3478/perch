@@ -107,6 +107,11 @@ key = "l"                        # one printable character, not a space, not r, 
 label = "laptop"
 ssh_host = "laptop"              # optional: an alias in ~/.ssh/config, dim while its port gives no answer
 
+[screen.plan]                    # the power plan a program here keeps, and the key that changes it; none by default
+key = "p"                        # a key the terminal handles, as a menu entry's
+file = "~/.local/state/power/plan"   # its first line is the plan's name
+without = "daily"                # the name while the file is missing or empty
+
 [[screen.go_to]]                 # a down service a program here manages; the first listed wins
 service = "radarr"
 tab = "ops"                      # the tab that manages it
@@ -115,7 +120,8 @@ tab = "ops"                      # the tab that manages it
 `ssh_host`, `collector`, `unit` and a menu entry's `ssh_host` reach a program
 as arguments, so none may be empty or start with `-`; `url` must start with
 `http://` or `https://`. Control characters are dropped from `title`, `hint`,
-`label` and `tab`, which reach the terminal; every other character is kept.
+`label`, `without`, `tab` and the plan's name, which reach the terminal; every
+other character is kept.
 
 Hours left are the pack's energy above `empty_at` over the watts being drawn:
 `~6 h left`, tens of minutes under two hours, `<10 min left` at the end,
@@ -168,6 +174,9 @@ with its age (`· 12 min old`), which a line too long for its terminal
 keeps while it can: the right-hand part goes first, then the text before
 the age.
 
+With `[screen.plan]` the device line ends in the plan's name and its key,
+`[p] long haul`. The file is read each second, so a new plan shows at once.
+
 Under the three lines, each drawn only when it applies:
 
 - a line for each fault perch can act on, with its key: the tunnel down or
@@ -191,7 +200,7 @@ hint line names what runs; Ctrl+C still ends perch. Any other key does
 nothing, and a paste is no keys: perch turns the terminal's bracketed paste
 on while it is up and drops what comes between its markers, but for a
 Ctrl+C, which ends perch there too. The menu's keys
-are the terminal's to handle: perch only draws them.
+and the plan's are the terminal's to handle: perch only draws them.
 
 The terminal gets the config's `title` (`OSC 2`), and while a `go_to`
 service is down, kitty's window variable `fault` set to its tab, in base64

@@ -5,11 +5,12 @@
 use super::state::{Effect, Key, Message, State};
 use super::view;
 use crate::action::{self, Action};
-use crate::config::Config;
+use crate::config::{Config, PlanEntry};
 use crate::glance;
 use crate::runner::SystemRunner;
 use crate::source::device::SysfsBattery;
 use crate::source::panel::{Panel, SysfsPanel};
+use crate::source::plan;
 use crossterm::cursor::Show;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
@@ -24,7 +25,8 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 use std::{panic, process, thread};
 
-/// How often the panel is read, and the reads looked at for being due.
+/// How often the panel and the plan are read, and the other reads looked at
+/// for being due.
 const TICK: Duration = Duration::from_secs(1);
 /// The exit code of a panic, Rust's own: the caller starts perch again.
 const PANICKED: i32 = 101;
@@ -76,7 +78,11 @@ pub fn run(config: Config, home: PathBuf) -> io::Result<()> {
     let (sender, receiver) = mpsc::channel();
     let panel: Arc<dyn Panel> = Arc::new(SysfsPanel::new(config.screen.backlight.clone()));
     spawn_signals(signals, sender.clone());
-    spawn_ticks(Arc::clone(&panel), sender.clone());
+    spawn_ticks(
+        Arc::clone(&panel),
+        config.screen.plan.clone(),
+        sender.clone(),
+    );
     spawn_keys(sender.clone());
 
     let mut shell = Shell {
@@ -226,9 +232,19 @@ fn spawn_signals(mut signals: Signals, sender: Sender<Message>) {
     });
 }
 
-fn spawn_ticks(panel: Arc<dyn Panel>, sender: Sender<Message>) {
+fn spawn_ticks(panel: Arc<dyn Panel>, plan: Option<PlanEntry>, sender: Sender<Message>) {
     thread::spawn(move || {
+        let mut sent = None;
+
         loop {
+            let now = plan.as_ref().map(plan::read);
+            if let Some(name) = now.clone().filter(|_| now != sent) {
+                if sender.send(Message::Plan(name)).is_err() {
+                    return;
+                }
+                sent = now;
+            }
+
             thread::sleep(TICK);
             if sender.send(Message::Tick { lit: panel.lit() }).is_err() {
                 return;

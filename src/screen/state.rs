@@ -27,6 +27,8 @@ pub enum Message {
     Tick {
         lit: bool,
     },
+    /// The power plan's name, at the start and when it changes.
+    Plan(String),
     LocalRead(Local),
     NetRead(Net),
     ActionDone,
@@ -78,6 +80,7 @@ pub struct State {
     go_to: Vec<GoTo>,
     now: Instant,
     lit: bool,
+    plan: Option<String>,
     local: Option<Read<Local>>,
     net: Option<Read<Net>>,
     local_running: bool,
@@ -103,6 +106,7 @@ impl State {
             go_to: config.go_to.clone(),
             now,
             lit,
+            plan: None,
             local: None,
             net: None,
             local_running: false,
@@ -137,6 +141,10 @@ impl State {
             Message::Key(key) => self.key(key, &mut effects),
             Message::Resize => self.draw(&mut effects),
             Message::Tick { lit } => self.tick(lit, &mut effects),
+            Message::Plan(plan) => {
+                self.plan = Some(plan);
+                self.draw(&mut effects);
+            }
             Message::LocalRead(local) => {
                 self.local = Some(Read {
                     value: local,
@@ -180,6 +188,10 @@ impl State {
 
     pub fn local(&self) -> Option<&Read<Local>> {
         self.local.as_ref()
+    }
+
+    pub fn plan(&self) -> Option<&str> {
+        self.plan.as_deref()
     }
 
     pub fn net(&self) -> Option<&Read<Net>> {
@@ -532,6 +544,26 @@ mod tests {
         let (_, effects) = State::new(&config(), Instant::now(), false);
 
         assert_eq!(reads(&effects), [] as [&Effect; 0]);
+    }
+
+    #[test]
+    fn a_new_plan_is_drawn_at_once_and_reads_nothing() {
+        let mut screen = Screen::started();
+
+        let effects = screen.at(1, Message::Plan("long haul".to_owned()));
+
+        assert_eq!(effects, [Effect::Draw]);
+        assert_eq!(screen.state.plan(), Some("long haul"));
+    }
+
+    #[test]
+    fn a_plan_changed_with_the_panel_off_is_drawn_when_it_is_on() {
+        let mut screen = Screen::started();
+        screen.at(1, Message::Tick { lit: false });
+
+        assert_eq!(screen.at(2, Message::Plan("long haul".to_owned())), []);
+        assert!(screen.tick(3).contains(&Effect::Draw));
+        assert_eq!(screen.state.plan(), Some("long haul"));
     }
 
     #[test]

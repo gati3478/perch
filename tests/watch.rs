@@ -520,6 +520,21 @@ fn nothing_is_read_while_the_panel_is_off_and_it_reads_once_it_is_on() {
 }
 
 #[test]
+fn the_plan_is_drawn_and_followed() {
+    let sandbox = Sandbox::well();
+    let config = std::fs::read_to_string(sandbox.config_path()).expect("read");
+    let plan = "[screen.plan]\nkey = \"p\"\nfile = \"~/plan\"\nwithout = \"daily\"\n";
+    std::fs::write(sandbox.config_path(), format!("{config}\n[screen]\n{plan}")).expect("write");
+
+    let screen = Screen::start(&sandbox, Start::Alone);
+    screen.wait_for_drawn("[p] daily");
+    std::fs::write(sandbox.home.join("plan"), "long haul\n").expect("write");
+    screen.wait_for_drawn("[p] long haul");
+    std::fs::remove_file(sandbox.home.join("plan")).expect("remove");
+    screen.wait_for_drawn("[p] daily");
+}
+
+#[test]
 fn neither_secret_is_drawn_or_an_argument() {
     let sandbox = Sandbox::well();
     let mut screen = Screen::start(&sandbox, Start::Alone);

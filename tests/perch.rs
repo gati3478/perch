@@ -821,7 +821,7 @@ fn version_is_the_package_version() {
     command.arg("--version");
     let run = sandbox.run_with(command);
 
-    assert_eq!((run.code, run.stdout.as_str()), (0, "perch 0.3.0\n"));
+    assert_eq!((run.code, run.stdout.as_str()), (0, "perch 0.4.0\n"));
 }
 
 #[test]

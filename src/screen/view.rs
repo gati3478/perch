@@ -56,6 +56,7 @@ fn rows(state: &State, config: &ScreenConfig, width: usize) -> Vec<render::Line>
         downloads: net.map(|net| &net.downloads),
         feeds: net.map(|net| net.feeds),
         device: local.map(|local| &local.device),
+        plan: config.plan.as_ref().map(|plan| plan.key).zip(state.plan()),
         net_since_s: since_s,
         net_old_s: state.net_old_s(),
         local_old_s: state.local_old_s(),
@@ -157,7 +158,7 @@ fn paint(line: &render::Line) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::draw;
-    use crate::config::{GoTo, MenuEntry, ScreenConfig, fake_config};
+    use crate::config::{GoTo, MenuEntry, PlanEntry, ScreenConfig, fake_config};
     use crate::glance::{Local, Net};
     use crate::screen::state::{Key, Message, State};
     use crate::source::device::{BatteryState, DeviceState, TailnetState, WifiState};
@@ -203,6 +204,49 @@ mod tests {
             },
         ];
         screen
+    }
+
+    fn with_plan(name: Option<&str>, local: Local, width: u16) -> Buffer {
+        let mut config = config();
+        config.plan = Some(PlanEntry {
+            key: 'p',
+            file: "/nowhere".into(),
+            without: "daily".to_owned(),
+        });
+        let (mut state, t0) = state(&config, Some(local), Some(net()));
+        if let Some(name) = name {
+            state.update(Message::Plan(name.to_owned()), t0);
+        }
+
+        buffer(&state, &config, width, 21)
+    }
+
+    #[test]
+    fn the_plan_and_its_key_end_the_device_line() {
+        let buffer = with_plan(Some("long haul"), local(), 97);
+
+        assert_eq!(
+            rows(&buffer)[2],
+            " device  86 % discharging · 4.2 W · wifi 46 % · tailnet up                         [p] long haul"
+        );
+        assert_eq!(colour_of(&buffer, "p] long haul"), Color::LightCyan);
+    }
+
+    #[test]
+    fn a_plan_not_yet_read_is_not_drawn() {
+        let drawn = rows(&with_plan(None, local(), 97));
+
+        assert!(!drawn[2].contains("[p]"), "{drawn:#?}");
+    }
+
+    #[test]
+    fn a_narrow_device_line_keeps_its_fault_and_drops_the_plan() {
+        let mut local = local();
+        local.device.wifi = WifiState::Down;
+        let drawn = rows(&with_plan(Some("long haul"), local, 50));
+
+        assert!(drawn[2].contains("wifi down"), "{drawn:#?}");
+        assert!(!drawn[2].contains("long haul"), "{drawn:#?}");
     }
 
     fn bare() -> ScreenConfig {

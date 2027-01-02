@@ -25,7 +25,7 @@ const DEFAULT_NET_EVERY_S: u64 = 300;
 const DEFAULT_RECENT_WITHIN_S: u64 = 86400;
 const DEFAULT_BACKLIGHT: &str = "/sys/class/backlight";
 const INTERVALS_S: std::ops::RangeInclusive<u64> = 1..=3600;
-/// The screen's own keys, which no menu entry may take.
+/// The screen's own keys, which neither a menu entry nor the plan may take.
 const OWN_KEYS: [char; 3] = ['r', 't', 'w'];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +98,7 @@ pub struct ScreenConfig {
     pub recent_within_s: u64,
     pub hint: String,
     pub menu: Vec<MenuEntry>,
+    pub plan: Option<PlanEntry>,
     pub go_to: Vec<GoTo>,
     /// The directory whose first `*/bl_power` says whether the panel is lit.
     pub backlight: PathBuf,
@@ -110,6 +111,17 @@ pub struct MenuEntry {
     pub label: String,
     /// An alias in ~/.ssh/config whose port must answer for the entry to be lit.
     pub ssh_host: Option<String>,
+}
+
+/// The power plan another program keeps in a file, drawn with the key that
+/// changes it, which another program handles too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanEntry {
+    pub key: char,
+    /// Its first line is the plan's name.
+    pub file: PathBuf,
+    /// The name drawn while the file is missing, unreadable or empty.
+    pub without: String,
 }
 
 /// The tab that manages a service, named while that service is down.
@@ -222,6 +234,7 @@ struct RawScreen {
     hint: String,
     #[serde(default)]
     menu: Vec<RawMenuEntry>,
+    plan: Option<RawPlan>,
     #[serde(default)]
     go_to: Vec<RawGoTo>,
     #[serde(default = "default_backlight")]
@@ -237,6 +250,7 @@ impl Default for RawScreen {
             recent_within_s: DEFAULT_RECENT_WITHIN_S,
             hint: String::new(),
             menu: Vec::new(),
+            plan: None,
             go_to: Vec::new(),
             backlight: default_backlight(),
         }
@@ -249,6 +263,14 @@ struct RawMenuEntry {
     key: String,
     label: String,
     ssh_host: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPlan {
+    key: String,
+    file: String,
+    without: String,
 }
 
 #[derive(Deserialize)]
@@ -393,20 +415,9 @@ fn screen(raw: RawScreen, home: &Path) -> Result<ScreenConfig, String> {
 
     let mut menu: Vec<MenuEntry> = Vec::new();
     for (number, entry) in (1..).zip(raw.menu) {
-        let key = menu_key(&entry.key).ok_or_else(|| {
-            format!("screen.menu entry {number}: key must be one printable character, not a space")
-        })?;
+        let key = place_key(&entry.key, &menu)
+            .map_err(|why| format!("screen.menu entry {number}: {why}"))?;
 
-        if OWN_KEYS.contains(&key) {
-            return Err(format!(
-                "screen.menu entry {number}: key {key} is the screen's own"
-            ));
-        }
-        if menu.iter().any(|earlier| earlier.key == key) {
-            return Err(format!(
-                "screen.menu entry {number}: key {key} is an earlier entry's"
-            ));
-        }
         // ssh reads it as an argument, as it does box.ssh_host.
         if entry
             .ssh_host
@@ -425,6 +436,8 @@ fn screen(raw: RawScreen, home: &Path) -> Result<ScreenConfig, String> {
         });
     }
 
+    let plan = raw.plan.map(|raw| plan(raw, &menu, home)).transpose()?;
+
     Ok(ScreenConfig {
         title: drop_controls(&raw.title),
         local_every_s: raw.local_every_s,
@@ -432,6 +445,7 @@ fn screen(raw: RawScreen, home: &Path) -> Result<ScreenConfig, String> {
         recent_within_s: raw.recent_within_s,
         hint: drop_controls(&raw.hint),
         menu,
+        plan,
         go_to: raw
             .go_to
             .into_iter()
@@ -442,6 +456,36 @@ fn screen(raw: RawScreen, home: &Path) -> Result<ScreenConfig, String> {
             .collect(),
         backlight: expand_home(&raw.backlight, home),
     })
+}
+
+fn plan(raw: RawPlan, menu: &[MenuEntry], home: &Path) -> Result<PlanEntry, String> {
+    let key = place_key(&raw.key, menu).map_err(|why| format!("screen.plan: {why}"))?;
+    let without = drop_controls(&raw.without);
+    if without.trim().is_empty() {
+        return Err("screen.plan: without must not be empty".to_owned());
+    }
+
+    Ok(PlanEntry {
+        key,
+        file: expand_home(&raw.file, home),
+        without,
+    })
+}
+
+/// A key drawn for another program to handle: neither the screen's own nor
+/// one of `taken`.
+fn place_key(text: &str, taken: &[MenuEntry]) -> Result<char, String> {
+    let key = menu_key(text)
+        .ok_or_else(|| "key must be one printable character, not a space".to_owned())?;
+
+    if OWN_KEYS.contains(&key) {
+        return Err(format!("key {key} is the screen's own"));
+    }
+    if taken.iter().any(|entry| entry.key == key) {
+        return Err(format!("key {key} is a menu entry's"));
+    }
+
+    Ok(key)
 }
 
 /// The one character of `text`, when it is printable and not a space.
@@ -499,6 +543,7 @@ pub(crate) fn fake_config() -> Config {
             recent_within_s: DEFAULT_RECENT_WITHIN_S,
             hint: String::new(),
             menu: Vec::new(),
+            plan: None,
             go_to: Vec::new(),
             backlight: PathBuf::from(NOWHERE),
         },
@@ -507,7 +552,7 @@ pub(crate) fn fake_config() -> Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{GoTo, MenuEntry, default_path, parse};
+    use super::{GoTo, MenuEntry, PlanEntry, default_path, parse};
     use std::path::{Path, PathBuf};
 
     const HOME: &str = "/home/someone";
@@ -690,6 +735,11 @@ ssh_host = "laptop"
 key = "c"
 label = "console"
 
+[screen.plan]
+key = "p"
+file = "~/state/plan"
+without = "daily"
+
 [[screen.go_to]]
 service = "screen:proxy"
 tab = "ops"
@@ -718,6 +768,7 @@ tab = "ops"
         assert_eq!(screen.recent_within_s, 86400);
         assert_eq!(screen.hint, "");
         assert_eq!(screen.menu, []);
+        assert_eq!(screen.plan, None);
         assert_eq!(screen.go_to, []);
         assert_eq!(screen.backlight, Path::new("/sys/class/backlight"));
     }
@@ -753,6 +804,14 @@ tab = "ops"
                     ssh_host: None,
                 },
             ]
+        );
+        assert_eq!(
+            screen.plan,
+            Some(PlanEntry {
+                key: 'p',
+                file: PathBuf::from("/home/someone/state/plan"),
+                without: "daily".to_owned(),
+            })
         );
         assert_eq!(
             screen.go_to,
@@ -807,6 +866,24 @@ tab = "ops"
     }
 
     #[test]
+    fn the_plans_key_is_held_to_the_menus_rules() {
+        for key in ["", "pp", " ", "r", "t", "w", "m", "c"] {
+            refused(
+                "key = \"p\"",
+                &format!("key = \"{key}\""),
+                "screen.plan: key",
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_needs_its_file_and_its_name_without_one() {
+        refused("file = \"~/state/plan\"\n", "", "file");
+        refused("without = \"daily\"\n", "", "without");
+        refused("without = \"daily\"", "without = \"\"", "screen.plan");
+    }
+
+    #[test]
     fn a_menu_ssh_host_is_refused_empty_or_starting_with_a_dash() {
         for host in ["", "-oProxyCommand=sh"] {
             refused(
@@ -826,6 +903,7 @@ tab = "ops"
             "colour",
         );
         refused("tab = \"ops\"", "tab = \"ops\"\nwindow = 2", "window");
+        refused("without =", "default =", "default");
     }
 
     #[test]
@@ -834,12 +912,14 @@ tab = "ops"
             .replace("title = \"home\"", "title = \"ho\\u001b]0;x\\u0007me\"")
             .replace("· B", "·\\r\\n B")
             .replace("label = \"Mac\"", "label = \"M\\u009bac\"")
+            .replace("without = \"daily\"", "without = \"dai\\u001bly\"")
             .replace("tab = \"ops\"", "tab = \"o\\tps\"");
         let screen = with_screen(&text).expect("valid").screen;
 
         assert_eq!(screen.title, "ho]0;xme");
         assert_eq!(screen.hint, "Y home · B ←/→ tabs");
         assert_eq!(screen.menu[0].label, "Mac");
+        assert_eq!(screen.plan.expect("a plan").without, "daily");
         assert_eq!(screen.go_to[0].tab, "ops");
     }
 }
