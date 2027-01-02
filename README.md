@@ -107,10 +107,10 @@ key = "l"                        # one printable character, not a space, not r, 
 label = "laptop"
 ssh_host = "laptop"              # optional: an alias in ~/.ssh/config, dim while its port gives no answer
 
-[screen.plan]                    # the power plan a program here keeps, and the key that changes it; none by default
-key = "p"                        # a key the terminal handles, as a menu entry's
+[screen.plan]                    # the power plan a program here keeps, and the key that changes it; none by default, and with it all three are needed
+key = "p"                        # a key the terminal handles, by a menu entry's rules, and none of theirs
 file = "~/.local/state/power/plan"   # its first line is the plan's name
-without = "daily"                # the name while the file is missing or empty
+without = "daily"                # the name while the file is missing or empty; itself never empty
 
 [[screen.go_to]]                 # a down service a program here manages; the first listed wins
 service = "radarr"
@@ -175,7 +175,8 @@ keeps while it can: the right-hand part goes first, then the text before
 the age.
 
 With `[screen.plan]` the device line ends in the plan's name and its key,
-`[p] long haul`. The file is read each second, so a new plan shows at once.
+`[p] long haul`. The file is read each second, with the panel off too, so a
+new plan shows at once.
 
 Under the three lines, each drawn only when it applies:
 
